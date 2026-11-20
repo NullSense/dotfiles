@@ -18,7 +18,6 @@
     }
   },
   "plugins": [
-    "@tarquinen/opencode-dcp@3.2.1",
     "cc-safety-net@2.8.1"
   ]
 }

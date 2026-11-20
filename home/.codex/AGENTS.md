@@ -82,6 +82,11 @@ Fix a bug → write a regression test immediately (TDD preferred).
   only allowlisted delete. `rm -rf` on absolute or home paths is denied, and the tool refuses
   anything in use or outside its approved roots. It also permits owned Python bytecode caches
   under `~/bin`, `~/.local/bin` and their dotfile sources; see `agent-clean` for exact scope.
+  Inside a `~/Programming/<repo>` checkout it removes explicitly named files that git does not
+  track (untracked or ignored: stray tests, `*.pyc`, `core.<pid>`), never tracked, linked or
+  secret-like ones. Label containers, networks and images you create
+  (`docker run|build|network create --label agent-clean.owner-root=<agent-scratch-dir>`) so
+  `docker --owner-root` can prove ownership without a bind; `--image <ref>` removes a labeled image.
   For a new project's or branch's disposable stack, use `agent-clean [--running] docker
   --owner-root <agent-scratch-dir> <names…>`. Keep its bind data in that owned scratch directory
   and use audit/test/bench/build names; the tool verifies ownership instead of requiring a new

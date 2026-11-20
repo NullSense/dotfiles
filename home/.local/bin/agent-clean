@@ -7,10 +7,12 @@ deletes only inside fixed roots, only things no running process is using:
   agent-clean path PATH...          a directory or file under an allowed root (never the root itself)
   agent-clean docker NAME...        a stopped test-stack or builder container (never volumes,
                                     never services); add --running for your own finished stack
-  agent-clean docker --owner-root PATH NAME...
+  agent-clean docker --owner-root PATH [NAME...] [--network NAME] [--image REF]
                                     any project's disposable audit/test/bench/build containers;
-                                    verify ownership through binds into a private agent-tmp root;
-                                    --network NAME also removes explicitly named, exclusively owned networks
+                                    ownership is a bind into the owner root or the label
+                                    agent-clean.owner-root=<owner root>; --network also removes
+                                    explicitly named, exclusively owned networks; --image removes a
+                                    label-owned image no running container uses
   agent-clean network --owner-worktree PATH --owner-git-common-dir PATH ID_OR_NAME...
                                     preview empty, exactly owned Sift test networks; --execute removes
                                     only networks, preserving containers and volumes
@@ -26,6 +28,21 @@ left by rootful Docker/BuildKit under an allowed path are removed through a thro
 container. Python bytecode files directly inside __pycache__ in ~/bin, ~/.local/bin and
 their dotfile source directories are also allowed. Whole cache directories must
 contain only owned regular .pyc/.pyo files; links and other contents are refused.
+
+Inside a git checkout under ~/Programming/<repo>, an explicitly named, owned regular file that
+the index does not track (untracked or gitignored: stray test files, *.pyc, core dumps such as
+`core.12345`) is allowed. So is a directory, below the work-tree root, holding only such files and
+plain subdirectories, at most 16 MiB in total (a __pycache__ of .pyc/.pyo has no other cap). Refused:
+symlinks, tracked paths, anything under .git or a nested repository, paths outside a git work tree,
+glob characters, and secret-like names (.env*, *.pem, *.key, credentials*, *secret*, id_*).
+
+Label ownership for Docker: create disposable objects with
+  docker run --label agent-clean.owner-root=<owner root> ...
+  docker build --label agent-clean.owner-root=<owner root> ...
+  docker network create --label agent-clean.owner-root=<owner root> ...
+where <owner root> is the exact resolved owned directory under ~/.cache/agent-tmp/<x> or
+~/.cache/claude-tmp/<x>, later passed as --owner-root. Names must still carry an
+audit/test/bench/acceptance/cache/build token. Volumes are never removed.
 """
 import os
 import argparse
@@ -63,6 +80,12 @@ CONTAINER_OK = re.compile(
 # Agent-owned name prefixes exempt from CONTAINER_NEVER: oracle's agent build/acceptance containers
 # carry a dated `oracle-cache-…-YYYYMMDD` name; its services (oracle-postgres-dev, …) don't.
 CONTAINER_AGENT_OWNED = re.compile(r"^(oracle-cache-|buildx_buildkit_oracle-)")
+# Repo-local leftovers: git decides what is disposable; these names are never removed from a checkout.
+SECRET_NAME = re.compile(r"^(\.env.*|.*\.pem|.*\.key|credentials.*|.*secret.*|id_.*)$", re.I)
+REPO_DIR_CAP = 16 * 2**20
+REPO_DIR_MAX_ENTRIES = 2000
+OWNER_LABEL = "agent-clean.owner-root"
+DISPOSABLE_NAME = re.compile(r"(?:^|[-_.])(audit|test|bench|acceptance|cache|build)(?:[-_.]|$)")
 CONTAINER_NEVER = re.compile(r"(oracle|infra|litellm|vllm|llama|hindsight|grafana|prometheus|loki|tempo)", re.I)
 
 
@@ -88,6 +111,79 @@ def allowed_bytecode(path):
     info = path.lstat()
     return (path.suffix in (".pyc", ".pyo") and stat.S_ISREG(info.st_mode)
             and info.st_uid == os.getuid())
+
+
+def git_toplevel(directory):
+    """The work tree containing `directory`, resolved, or None. fsmonitor is disabled so a repo's
+    config cannot run a helper during the check."""
+    out = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(directory),
+                          "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if out.returncode or not out.stdout.strip():
+        return None
+    return Path(os.path.realpath(out.stdout.strip()))
+
+
+def git_tracked_any(top, rel):
+    """True when the index holds `rel` or anything below it; None when git cannot say."""
+    out = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(top), "ls-files",
+                          "--cached", "-z", "--", f":(literal){rel}"], capture_output=True, text=True)
+    if out.returncode:
+        return None
+    return bool(out.stdout)
+
+
+def repo_refusal(real, raw):
+    """Why `real` (under ~/Programming) is not a removable untracked/ignored leftover, or None."""
+    if any(c in raw for c in "*?[]"):
+        return "glob characters are refused; name each file explicitly"
+    try:
+        info = real.lstat()
+    except OSError:
+        return "repo-local paths must exist"
+    if stat.S_ISLNK(info.st_mode):
+        return "symlinks inside a checkout are refused"
+    if info.st_uid != os.getuid():
+        return "not owned by you"
+    if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+        return "only regular files and directories are allowed"
+    top = git_toplevel(real if stat.S_ISDIR(info.st_mode) else real.parent)
+    if top is None or (top != real and top not in real.parents) or PROGRAMMING not in top.parents:
+        return "not inside a git work tree under ~/Programming"
+    if top == real:
+        return "a work-tree root is never removed"
+    rel = real.relative_to(top)
+    if ".git" in rel.parts:
+        return "paths under .git are refused"
+    if SECRET_NAME.match(real.name):
+        return "secret-like name"
+    tracked = git_tracked_any(top, rel)
+    if tracked is None:
+        return "git could not list the index"
+    if tracked:
+        return "tracked by git"
+    if stat.S_ISREG(info.st_mode):
+        return None
+    pycache = real.name == "__pycache__"
+    total, entries = 0, 0
+    for dirpath, dirs, files in os.walk(real):
+        for name in dirs + files:
+            entries += 1
+            child = Path(dirpath) / name
+            child_info = child.lstat()
+            if SECRET_NAME.match(name) or name == ".git":
+                return f"contains a secret-like name or nested repository ({child})"
+            if child_info.st_uid != os.getuid():
+                return f"contains a file not owned by you ({child})"
+            if stat.S_ISDIR(child_info.st_mode) and not pycache:
+                continue
+            if not stat.S_ISREG(child_info.st_mode):
+                return f"contains a link, special file or (in __pycache__) a subdirectory ({child})"
+            if pycache and child.suffix not in (".pyc", ".pyo"):
+                return f"__pycache__ holds a non-bytecode file ({child})"
+            total += child_info.st_size
+    if not pycache and (total > REPO_DIR_CAP or entries > REPO_DIR_MAX_ENTRIES):
+        return f"directory exceeds the {REPO_DIR_CAP // 2**20} MiB / {REPO_DIR_MAX_ENTRIES}-entry cap"
+    return None
 
 
 def worktree_roots():
@@ -117,6 +213,11 @@ def allowed_path(raw):
             return real
     if allowed_bytecode(real):
         return real
+    if PROGRAMMING in real.parents:
+        reason = repo_refusal(real, raw)
+        if reason is None:
+            return real
+        fail(f"refused: {raw}: {reason}")
     fail(f"refused: {raw} is outside the allowed roots or approved Python bytecode caches "
          "(agent-tmp, claude-tmp, worktree build output, command __pycache__)")
 
@@ -213,15 +314,25 @@ def clean_paths(raws, dry):
     print(f"total {freed / 2**30:.2f} GiB")
 
 
+def owner_labeled(labels, owner):
+    """The agent-clean.owner-root label names exactly this owner root (only agent-tmp/claude-tmp)."""
+    if labels is None:
+        return False
+    if not isinstance(labels, dict):
+        raise ValueError
+    label_roots = [root for root in TMP_ROOTS if root.name in ("agent-tmp", "claude-tmp")]
+    return (labels.get(OWNER_LABEL) == str(owner)
+            and any(root in owner.parents for root in label_roots))
+
+
 def owned_container(name, owner):
     """Prove a disposable container belongs to the asserted scratch root, on any branch.
 
-    Names alone are insufficient for new project namespaces. Require a bind witness,
-    no foreign writable bind, and no service restart policy; pin deletion to the ID.
+    Names alone are insufficient for new project namespaces. Require a bind witness or the exact
+    owner label, no foreign writable bind, and no service restart policy; pin deletion to the ID.
     Docker volumes are deliberately excluded from ownership/deletion decisions.
     """
-    if (not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", name)
-            or not re.search(r"(?:^|[-_.])(audit|test|bench|acceptance|cache|build)(?:[-_.]|$)", name)):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", name) or not DISPOSABLE_NAME.search(name):
         fail(f"refused: {name} lacks a disposable test/audit/build name")
     result = subprocess.run(["docker", "inspect", name], capture_output=True, text=True)
     if result.returncode:
@@ -250,14 +361,37 @@ def owned_container(name, owner):
             witnessed |= inside
             if not inside and mount.get("RW") is not False:
                 fail(f"refused: {name} has a writable bind outside its owner root")
-        if not witnessed:
-            fail(f"refused: {name} has no bind into the asserted owner root")
+        if not witnessed and not owner_labeled((record.get("Config") or {}).get("Labels"), owner):
+            fail(f"refused: {name} has no bind into, or {OWNER_LABEL} label for, the asserted owner root")
     except (KeyError, TypeError, ValueError, OSError):
         fail(f"refused: {name} has unknown ownership, identity or service state")
     return record
 
 
-def clean_containers(names, dry, running_ok, owner_root=None, networks=()):
+def owned_image(ref, owner):
+    """A label-owned image with a disposable name, a single tag and no running user."""
+    if (not re.fullmatch(r"[a-z0-9][a-z0-9_./-]*(:[A-Za-z0-9_.-]+)?", ref)
+            or not DISPOSABLE_NAME.search(ref.split(":")[0].rsplit("/", 1)[-1])):
+        fail(f"refused: image {ref} lacks a disposable test/audit/build name")
+    tag = ref if ":" in ref.rsplit("/", 1)[-1] else ref + ":latest"
+    found = docker_json(["image", "inspect", ref])
+    try:
+        if not isinstance(found, list) or len(found) != 1:
+            raise ValueError
+        image = found[0]
+        if (not re.fullmatch(r"sha256:[0-9a-f]{64}", image["Id"]) or image.get("RepoTags") != [tag]
+                or not owner_labeled((image.get("Config") or {}).get("Labels"), owner)):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        fail(f"refused: image {ref} is not singly tagged and labeled {OWNER_LABEL}={owner}")
+    users = subprocess.run(["docker", "ps", "-q", "--filter", f"ancestor={image['Id']}"],
+                           capture_output=True, text=True)
+    if users.returncode or users.stdout.strip():
+        fail(f"refused: image {ref} is used by a running container (or Docker could not tell)")
+    return image
+
+
+def clean_containers(names, dry, running_ok, owner_root=None, networks=(), images=()):
     owner = None
     if owner_root is not None:
         owner = allowed_path(owner_root)
@@ -266,6 +400,9 @@ def clean_containers(names, dry, running_ok, owner_root=None, networks=()):
                 or owner.stat().st_mode & 0o022):
             fail("refused: --owner-root must be an owned, non-shared directory inside an agent scratch root")
     stack_networks = []
+    if images and owner is None:
+        fail("refused: --image requires --owner-root")
+    owned_images = [owned_image(ref, owner) for ref in images]
     if networks:
         if owner is None:
             fail("refused: --network requires --owner-root")
@@ -287,8 +424,7 @@ def clean_containers(names, dry, running_ok, owner_root=None, networks=()):
             fail("refused: stack has a running container; explicit --running required")
         owned_ids = {record["Id"] for record in records if record is not None}
         for name in networks:
-            if (not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", name)
-                    or not re.search(r"(?:^|[-_.])(audit|test|bench|acceptance|cache|build)(?:[-_.]|$)", name)):
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", name) or not DISPOSABLE_NAME.search(name):
                 fail("refused: network lacks a disposable test/audit/build name")
             found = docker_json(["network", "inspect", name])
             if not isinstance(found, list) or len(found) != 1:
@@ -298,10 +434,15 @@ def clean_containers(names, dry, running_ok, owner_root=None, networks=()):
             identity = {key: value for key, value in network.items() if key not in ("Containers", "Status")}
             witnessed = isinstance(endpoints, dict) and endpoints and set(endpoints).issubset(owned_ids)
             resumed = endpoints == {} and proofs.get(name) == identity
+            try:
+                labeled = (owner_labeled(network.get("Labels"), owner) and isinstance(endpoints, dict)
+                           and set(endpoints).issubset(owned_ids))
+            except ValueError:
+                labeled = False
             if (network.get("Name") != name or not re.fullmatch(r"[0-9a-f]{64}", network.get("Id", ""))
                     or network.get("Driver") != "bridge" or network.get("Scope") != "local"
                     or network.get("Ingress") is not False or network.get("ConfigOnly") is not False
-                    or not (witnessed or resumed)):
+                    or not (witnessed or resumed or labeled)):
                 fail("refused: network is not exclusively attached to this proven owned stack")
             stack_networks.append(network)
             proofs[name] = identity
@@ -349,7 +490,12 @@ def clean_containers(names, dry, running_ok, owner_root=None, networks=()):
             fail("refused: stack network changed or still has attached endpoints")
         # Docker independently refuses deletion if an endpoint attaches after inspection.
         subprocess.run(["docker", "network", "rm", network["Id"]], check=True)
-
+    for image in owned_images:
+        if dry:
+            print(f"would remove image {image['RepoTags'][0]} ({image['Id']})")
+            continue
+        # No --force: Docker itself refuses while any container still references the image.
+        subprocess.run(["docker", "image", "rm", image["Id"]], check=True)
 
 
 def docker_json(arguments):
@@ -470,12 +616,18 @@ def main(argv):
         clean_paths(args[1:], dry)
     else:
         parser = argparse.ArgumentParser(prog="agent-clean docker")
-        parser.add_argument("--owner-root", help="owned agent scratch directory containing stack bind mounts")
+        parser.add_argument("--owner-root", help="owned agent scratch directory: stack bind mounts "
+                            f"go under it, or objects carry --label {OWNER_LABEL}=<this exact path>")
         parser.add_argument("--network", action="append", default=[],
-                            help="explicit disposable network attached exclusively to this owned stack")
-        parser.add_argument("names", nargs="+")
+                            help="explicit disposable network attached exclusively to this owned stack, "
+                            "or labeled for the owner root")
+        parser.add_argument("--image", action="append", default=[],
+                            help="label-owned, singly tagged disposable image no running container uses")
+        parser.add_argument("names", nargs="*")
         options = parser.parse_args(args[1:])
-        clean_containers(options.names, dry, running_ok, options.owner_root, options.network)
+        if not (options.names or options.network or options.image):
+            fail("usage: agent-clean docker [--owner-root PATH] NAME... [--network NAME] [--image REF]")
+        clean_containers(options.names, dry, running_ok, options.owner_root, options.network, options.image)
 
 
 if __name__ == "__main__":

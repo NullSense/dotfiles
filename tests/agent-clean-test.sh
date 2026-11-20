@@ -332,4 +332,131 @@ with lease_path.open('wb') as lease:
 network_case(execute=True)  # Released lease permits exact-owner cleanup.
 print('PASS: network preview/execution, exact ID, active/transitional references, foreign/default networks and raced endpoints')
 
+# Repo-local untracked/ignored leftovers: git decides; tracked, linked and secret-like paths refused.
+os.environ.update(GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
+repo = home/'Programming/app'
+(repo/'apps/web/src').mkdir(parents=True)
+git = lambda *a: subprocess.run(['git', '-C', str(repo), *a], check=True, capture_output=True)
+git('init', '-q')
+(repo/'.gitignore').write_text('__pycache__/\n*.pyc\ncore\ncore.*\n.env\nbig/\n')
+(repo/'apps/web/src/app.ts').write_text('tracked')
+(repo/'apps/web/src/tracked-dir').mkdir()
+(repo/'apps/web/src/tracked-dir/keep.ts').write_text('tracked')
+git('add', '.')
+git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'init')
+(repo/'apps/web/src/tracked-dir/extra.tmp').write_text('untracked')
+web = repo/'apps/web'
+allowed = {
+    'untracked test file': web/'src/agent-probe.test.ts',
+    'core dump': web/'core.12345',
+    'bare core': web/'core',
+    'ignored pyc': web/'src/__pycache__/m.cpython-314.pyc',
+}
+for target in allowed.values():
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b'x')
+(web/'scratch-dir/nested').mkdir(parents=True)
+(web/'scratch-dir/nested/out.log').write_text('log')
+for label, target in [*allowed.items(), ('pycache dir', web/'src/__pycache__'),
+                      ('untracked dir', web/'scratch-dir')]:
+    assert clean.allowed_path(str(target)) == target, label
+refused = []
+def make(rel, content=b'x'):
+    target = web/rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(content)
+    refused.append(target)
+    return target
+for name in ['.env', '.env.local', 'server.pem', 'tls.key', 'credentials.json', 'my-secret.txt',
+             'id_ed25519', 'API_SECRET']:
+    make('src/'+name)
+link = web/'src/link.ts'
+link.symlink_to(web/'src/agent-probe.test.ts')
+refused += [link, web/'src/app.ts', web/'src/tracked-dir', web/'src', web, repo,
+            repo/'.git/config', repo/'.git']
+make('pydir/__pycache__/stray.py'); refused[-1] = web/'pydir/__pycache__'
+(web/'pydir2/__pycache__/sub').mkdir(parents=True); refused.append(web/'pydir2/__pycache__')
+make('leaky/.env.production'); refused.append(web/'leaky')
+(web/'linky').mkdir(); (web/'linky/l').symlink_to(home/'documents'); refused.append(web/'linky')
+make('big/blob.bin', b'\0' * (clean.REPO_DIR_CAP + 1)); refused[-1] = web/'big'
+(web/'nested-repo').mkdir(); subprocess.run(['git', 'init', '-q', str(web/'nested-repo')], check=True)
+refused.append(web/'nested-repo')
+(home/'Programming/plain').mkdir(); (home/'Programming/plain/core.1').write_text('x')
+refused.append(home/'Programming/plain/core.1')
+for target in refused:
+    rejected(target)
+rejected(str(web/'core.*'))
+rejected(str(web/'src/*.pyc'))
+rejected(web/'missing-file.ts')
+uid = clean.os.getuid
+clean.os.getuid = lambda: uid()+1
+rejected(web/'core.12345')
+clean.os.getuid = uid
+clean.users_of = lambda _: [4242]
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    try: clean.clean_paths([str(web/'core.12345')], False)
+    except SystemExit as error: assert error.code == 2
+    else: raise AssertionError('Deleted an open core dump')
+clean.users_of = lambda _: []
+with contextlib.redirect_stdout(io.StringIO()): clean.clean_paths([str(web/'core.12345')], True)
+assert (web/'core.12345').exists()
+with contextlib.redirect_stdout(io.StringIO()):
+    clean.clean_paths([str(t) for t in allowed.values()] + [str(web/'scratch-dir')], False)
+assert not any(t.exists() for t in allowed.values()) and not (web/'scratch-dir').exists()
+assert (web/'src/app.ts').exists() and (web/'src/tracked-dir/keep.ts').exists()
+print('PASS: repo untracked/ignored files, core dumps, __pycache__ and small untracked dirs accepted; tracked, symlinked, secret-like, glob, .git, nested-repo, oversized, foreign-uid, in-use and non-repo paths refused')
+
+# Label ownership: containers, networks and images labeled with the exact owner root.
+label_root = str(clean.allowed_path(str(owner_root)))
+def with_label(value=label_root):
+    return lambda c: (c.update(Config={'Labels': {clean.OWNER_LABEL: value}}), c.update(Mounts=[]))
+owned_case(lambda c: c.update(Mounts=[]), reject=True)              # no bind, no label
+owned_case(with_label())                                             # label only
+owned_case(with_label(), dry=True)
+owned_case(with_label(label_root+'-other'), reject=True)
+owned_case(with_label(str(tmp)), reject=True)                        # parent of the owner root
+owned_case(lambda c: (with_label()(c), c.update(Name='/oracle-api')), reject=True)
+owned_case(lambda c: (with_label()(c), c['State'].update(Running=True)), reject=True)
+owned_case(lambda c: (with_label()(c), c['State'].update(Running=True)), running_ok=True)
+owned_case(lambda c: (with_label()(c), c['HostConfig']['RestartPolicy'].update(Name='always')), reject=True)
+owned_case(lambda c: (with_label()(c), c['Mounts'].append({'Type':'bind','Source':'/srv','RW':True})), reject=True)
+owned_case(lambda c: c.update(Config={'Labels': 'not-a-dict'}, Mounts=[]), reject=True)
+stack_network_case(lambda n: n.update(Containers={}, Labels={clean.OWNER_LABEL: label_root}))
+stack_network_case(lambda n: n.update(Labels={clean.OWNER_LABEL: label_root}))
+stack_network_case(lambda n: n.update(Containers={}, Labels={clean.OWNER_LABEL: label_root+'x'}), reject=True)
+stack_network_case(lambda n: n.update(Containers={'f'*64: {}}, Labels={clean.OWNER_LABEL: label_root}), reject=True)
+stack_network_case(lambda n: n.update(Containers={}, Name='prod-net', Labels={clean.OWNER_LABEL: label_root}), reject=True)
+def image_case(ref='lane-audit-stage:local', mutate=None, reject=False, dry=False, running_user=False, root=True):
+    image = {'Id': 'sha256:'+'e'*64, 'RepoTags': ['lane-audit-stage:local'],
+             'Config': {'Labels': {clean.OWNER_LABEL: label_root}}}
+    if mutate: mutate(image)
+    calls = []
+    def docker(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd == ['docker', 'image', 'inspect', ref]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps([image]), '')
+        if cmd == ['docker', 'ps', '-q', '--filter', 'ancestor='+image['Id']]:
+            return subprocess.CompletedProcess(cmd, 0, 'c'*12+'\n' if running_user else '', '')
+        if cmd == ['docker', 'image', 'rm', image['Id']]:
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+        raise AssertionError('Unexpected Docker call: '+repr(cmd))
+    args = ['docker', '--image', ref] + (['--owner-root', str(owner_root)] if root else [])
+    if dry: args.insert(0, '--dry-run')
+    with patch.object(clean.subprocess, 'run', side_effect=docker), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try: clean.main(args)
+        except SystemExit as error: assert reject and error.code == 2
+        else: assert not reject, 'Accepted unsafe image '+ref
+    removals = [c for c in calls if c[:3] == ['docker', 'image', 'rm']]
+    assert removals == ([] if dry or reject else [['docker', 'image', 'rm', image['Id']]]), calls
+image_case()
+image_case(dry=True)
+image_case(running_user=True, reject=True)
+image_case(root=False, reject=True)
+image_case(mutate=lambda i: i['Config'].update(Labels={}), reject=True)
+image_case(mutate=lambda i: i['Config'].update(Labels={clean.OWNER_LABEL: label_root+'-x'}), reject=True)
+image_case(mutate=lambda i: i['RepoTags'].append('lane-audit-stage:other'), reject=True)
+image_case(mutate=lambda i: i.update(Id='e'*12), reject=True)
+image_case(ref='postgres:16', mutate=lambda i: i.update(RepoTags=['postgres:16']), reject=True)
+print('PASS: label-owned containers, networks and images accepted; missing/mismatched labels, service names, restart policies, foreign endpoints, multi-tag, running users and missing --owner-root refused')
+
 PY

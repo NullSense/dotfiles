@@ -1,0 +1,9 @@
+[Unit]
+Description=Remove claimed agent scratch roots whose session ended or whose creator is gone (agent-clean sweep --stale)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agent-clean --log sweep --stale --older-than 24h
+TimeoutStartSec=10min
+Nice=10
+IOSchedulingClass=idle

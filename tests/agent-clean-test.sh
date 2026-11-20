@@ -22,6 +22,7 @@ clean.WORKTREES = home/'Programming/.sift-worktrees'
 clean.PROGRAMMING = home/'Programming'
 clean.users_of = lambda _: []
 clean.containers_mounting = lambda _: []
+clean.LOG = home/'.local/state/agent-clean/agent-clean.log'
 def rejected(path):
     with contextlib.redirect_stderr(io.StringIO()):
         try: clean.allowed_path(str(path))
@@ -458,5 +459,137 @@ image_case(mutate=lambda i: i['RepoTags'].append('lane-audit-stage:other'), reje
 image_case(mutate=lambda i: i.update(Id='e'*12), reject=True)
 image_case(ref='postgres:16', mutate=lambda i: i.update(RepoTags=['postgres:16']), reject=True)
 print('PASS: label-owned containers, networks and images accepted; missing/mismatched labels, service names, restart policies, foreign endpoints, multi-tag, running users and missing --owner-root refused')
+
+# Claimed owner roots: claim, explicit sweep, session/agent sweep, stale sweep and the hook.
+import time
+os.environ.pop('CLAUDE_PID', None)
+os.environ['CLAUDE_CODE_SESSION_ID'] = 'sess-a'
+out = io.StringIO()
+with contextlib.redirect_stdout(out): clean.main(['claim', '--project', 'proj', '--task', 'lane x'])
+claimed = Path(out.getvalue().strip())
+marker = clean.read_marker(claimed)
+assert claimed.parent == Path(os.path.realpath(clean.TMP_ROOTS[0]))/'proj' and claimed.name.startswith('lane-x-')
+assert marker['session_id'] == 'sess-a' and clean.creator_alive(marker) and claimed.stat().st_mode & 0o777 == 0o700
+def run_quiet(*args):
+    with contextlib.redirect_stdout(io.StringIO()) as o, contextlib.redirect_stderr(io.StringIO()) as e:
+        try: clean.main(list(args))
+        except SystemExit as error: return error.code, o.getvalue()+e.getvalue()
+    return 0, o.getvalue()+e.getvalue()
+code, _ = run_quiet('claim', str(home/'documents/root'))
+assert code == 2, 'claimed a root outside the scratch roots'
+os.environ['CLAUDE_CODE_SESSION_ID'] = 'sess-other'
+assert run_quiet('claim', str(claimed))[0] == 2, 'adopted another session root'
+os.environ['CLAUDE_CODE_SESSION_ID'] = 'sess-a'
+dead = subprocess.Popen(['true']); dead.wait()
+def mkroot(name, **fields):
+    root = clean.TMP_ROOTS[0]/'proj'/name
+    root.mkdir(parents=True, mode=0o700)
+    (root/'data.txt').write_text('scratch')
+    marker = {'schema': 1, 'uid': os.getuid(), 'pid': dead.pid, 'pid_start': None, 'comm': 'x',
+              'session_id': 'sess-a', 'agent_id': None, 'created': time.time() - 2*86400, 'ended': None}
+    marker.update(fields)
+    clean.write_marker(root, marker)
+    return root
+real_docker_lines = clean.docker_lines
+clean.docker_lines = lambda args: []
+stale = mkroot('stale')
+fresh = mkroot('fresh', created=time.time())
+live = mkroot('live', pid=os.getpid(), pid_start=clean.proc_start(os.getpid()))
+reused = mkroot('reused', pid=os.getpid(), pid_start=1)
+ended = mkroot('ended', pid=os.getpid(), pid_start=clean.proc_start(os.getpid()), created=time.time(), ended=time.time())
+foreign = mkroot('foreign'); (foreign/clean.MARKER).write_text(json.dumps({**json.loads((foreign/clean.MARKER).read_text()), 'uid': os.getuid()+1}))
+unmarked = clean.TMP_ROOTS[0]/'proj'/'unmarked'; unmarked.mkdir()
+shared = mkroot('shared'); shared.chmod(0o777)
+busy = mkroot('busy')
+clean.users_of = lambda path: [999] if path == busy else []
+assert run_quiet('--dry-run', 'sweep', '--stale')[0] == 0
+assert all(r.exists() for r in [stale, reused, ended, busy])
+code, output = run_quiet('sweep', '--stale', '--older-than', '24h')
+assert code == 0 and '3 root(s) removed, 1 kept' in output, output
+assert not stale.exists() and not reused.exists() and not ended.exists(), 'stale/reused/ended roots kept'
+assert all(r.exists() for r in [fresh, live, foreign, unmarked, shared, busy, claimed]), 'swept a live, foreign, unmarked, shared or in-use root'
+assert run_quiet('sweep', '--stale', '--older-than', 'soon')[0] == 2
+shared.chmod(0o700)
+clean.users_of = lambda _: []
+# Session and subagent sweeps take only that session's (or agent's) roots, whatever their age.
+mine = mkroot('mine-agent', agent_id='agent-1', created=time.time(), pid=os.getpid(), pid_start=clean.proc_start(os.getpid()))
+theirs = mkroot('their-agent', agent_id='agent-2', created=time.time(), pid=os.getpid(), pid_start=clean.proc_start(os.getpid()))
+other_session = mkroot('other-session', session_id='sess-b', created=time.time())
+# The hook: Stop and agent-less SubagentStop do nothing; dry-run SubagentStop previews only its root.
+def hook(payload, dry=True, raw=None):
+    args = (['--dry-run'] if dry else []) + ['hook']
+    with patch.object(clean.sys, 'stdin', io.StringIO(raw if raw is not None else json.dumps(payload))):
+        return run_quiet(*args)
+assert hook({'hook_event_name': 'Stop', 'session_id': 'sess-a'}) == (0, '')
+assert hook({'hook_event_name': 'SubagentStop', 'session_id': 'sess-a'}) == (0, '')
+assert hook(None, raw='{not json')[0] == 0
+code, output = hook({'hook_event_name': 'SubagentStop', 'session_id': 'sess-a', 'agent_id': 'agent-1'})
+assert code == 0 and 'would remove '+str(mine) in output and str(theirs) not in output, output
+assert mine.exists()
+spawned = []
+with patch.object(clean.subprocess, 'Popen', side_effect=lambda cmd, **kw: spawned.append(cmd)):
+    assert hook({'hook_event_name': 'SubagentStop', 'session_id': 'sess-a', 'agent_id': 'agent-1'}, dry=False)[0] == 0
+assert spawned and spawned[0][-5:] == ['--session', 'sess-a', '--agent', 'agent-1', '--mark-ended'], spawned
+assert clean.read_marker(mine)['ended'] is None, 'hook walked the roots inline'
+assert 'hook SubagentStop' in clean.LOG.read_text()
+clean.users_of = lambda path: [999] if path == mine else []
+code, output = run_quiet('sweep', '--session', 'sess-a', '--agent', 'agent-1', '--mark-ended')
+assert mine.exists() and clean.read_marker(mine)['ended'] and clean.read_marker(theirs)['ended'] is None, output
+clean.users_of = lambda _: []
+code, output = run_quiet('sweep', '--stale')  # The ended, no-longer-busy root is retried.
+assert not mine.exists() and theirs.exists() and other_session.exists() and fresh.exists(), output
+code, output = run_quiet('sweep', '--session', 'sess-a')
+assert not theirs.exists() and not claimed.exists() and other_session.exists() and live.exists() is False
+clean.LOG.write_bytes(b'x' * (clean.LOG_CAP + 1)); clean.open_log().close()
+assert clean.LOG.with_name(clean.LOG.name+'.1').exists() and clean.LOG.stat().st_size == 0
+print('PASS: claim, stale sweep (dead/reused creator, ended) keeps live, fresh, foreign, unmarked, shared and in-use roots; session/agent sweeps scoped; hook dry-run, no-op events, bad input, ended marking, detached spawn and log rotation')
+
+# A sweep removes the root's label-owned Docker objects first; any doubt keeps the root.
+clean.docker_lines = real_docker_lines
+dock = mkroot('docker-owned', session_id='sess-c')
+dock_label = str(dock)
+def sweep_case(mutate=None, listing_fails=False, dry=False):
+    ctr = {'Id': 'a'*64, 'Name': '/proj-test-api', 'HostConfig': {'RestartPolicy': {'Name': 'no'}},
+           'State': {'Running': False, 'Paused': False, 'Restarting': False}, 'Mounts': [],
+           'Config': {'Labels': {clean.OWNER_LABEL: dock_label}}}
+    net = {'Id': 'b'*64, 'Name': 'proj-test-net', 'Driver': 'bridge', 'Scope': 'local', 'Ingress': False,
+           'ConfigOnly': False, 'Labels': {clean.OWNER_LABEL: dock_label}, 'Containers': {ctr['Id']: {}}}
+    img = {'Id': 'sha256:'+'e'*64, 'RepoTags': ['proj-test-img:local'], 'Config': {'Labels': {clean.OWNER_LABEL: dock_label}}}
+    if mutate: mutate(ctr, net, img)
+    gone = set(); calls = []
+    def docker(cmd, **kwargs):
+        calls.append(cmd)
+        ok = lambda out='': subprocess.CompletedProcess(cmd, 0, out, '')
+        if cmd[:3] == ['docker', 'ps', '-a']:
+            return subprocess.CompletedProcess(cmd, 1 if listing_fails else 0, 'proj-test-api\n', '')
+        if cmd[:3] == ['docker', 'network', 'ls']: return ok('proj-test-net\n')
+        if cmd[:3] == ['docker', 'image', 'ls']: return ok('proj-test-img:local\n')
+        if cmd == ['docker', 'inspect', 'proj-test-api']:
+            return subprocess.CompletedProcess(cmd, 1, '', 'Error: No such object: x') if 'c' in gone else ok(json.dumps([ctr]))
+        if cmd[:3] == ['docker', 'network', 'inspect']:
+            return ok(json.dumps([{**net, 'Containers': {k: v for k, v in net['Containers'].items() if not ('c' in gone and k == ctr['Id'])}}]))
+        if cmd == ['docker', 'image', 'inspect', 'proj-test-img:local']: return ok(json.dumps([img]))
+        if cmd[:4] == ['docker', 'ps', '-q', '--filter']: return ok()
+        if cmd == ['docker', 'rm', '-f', ctr['Id']]: gone.add('c'); return ok()
+        if cmd[:3] in (['docker', 'network', 'rm'], ['docker', 'image', 'rm']): return ok()
+        raise AssertionError('Unexpected Docker call: '+repr(cmd))
+    with patch.object(clean.subprocess, 'run', side_effect=docker):
+        code, output = run_quiet(*(['--dry-run'] if dry else []), 'sweep', '--owner-root', str(dock))
+    return code, [c for c in calls if 'rm' in c[:3]], output
+code, removals, output = sweep_case(dry=True)
+assert code == 0 and removals == [] and dock.exists() and 'would remove network' in output, output
+code, removals, output = sweep_case(lambda c, n, i: c['State'].update(Running=True))
+assert code == 1 and removals == [] and dock.exists(), (removals, output)
+code, removals, output = sweep_case(lambda c, n, i: c['Config']['Labels'].update({clean.OWNER_LABEL: dock_label+'-x'}))
+assert code == 1 and removals == [] and dock.exists(), 'swept a foreign-labeled container'
+code, removals, output = sweep_case(lambda c, n, i: n['Containers'].update({'f'*64: {}}))
+assert code == 1 and ['docker', 'network', 'rm', 'b'*64] not in removals and dock.exists()
+code, removals, output = sweep_case(listing_fails=True)
+assert code == 1 and removals == [] and dock.exists()
+code, removals, output = sweep_case()
+assert code == 0 and removals == [['docker', 'rm', '-f', 'a'*64], ['docker', 'network', 'rm', 'b'*64],
+                                  ['docker', 'image', 'rm', 'sha256:'+'e'*64]] and not dock.exists(), (removals, output)
+assert not any('volume' in ' '.join(c) for c in removals)
+print('PASS: owner-root sweep removes label-owned container, network and image before the root; running, foreign-labeled, foreign-endpoint and unlisted states keep the root; dry-run removes nothing')
 
 PY

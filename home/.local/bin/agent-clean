@@ -16,6 +16,19 @@ deletes only inside fixed roots, only things no running process is using:
   agent-clean network --owner-worktree PATH --owner-git-common-dir PATH ID_OR_NAME...
                                     preview empty, exactly owned Sift test networks; --execute removes
                                     only networks, preserving containers and volumes
+  agent-clean claim [--project P] [--task T] [--agent ID] [DIR]
+                                    create (or adopt) an owner root and print its path; records the
+                                    creator pid, session and time in .agent-clean-owner.json
+  agent-clean sweep --owner-root DIR  remove the root's label-owned stopped containers, networks and
+                                    images, then the root itself if nothing uses it
+  agent-clean sweep --session ID [--agent ID]
+                                    sweep every claimed root of that session (or subagent)
+  agent-clean sweep --stale [--older-than 24h]
+                                    sweep claimed roots marked ended, or whose creator process is gone
+                                    and that are older than the threshold
+  agent-clean hook                  Claude Code SessionEnd/SubagentStop hook (JSON on stdin): starts a
+                                    detached `sweep --session ID [--agent ID] --mark-ended`; never fails
+  agent-clean --log ...             append output to ~/.local/state/agent-clean/agent-clean.log
   agent-clean --dry-run ...         show what would be removed
 
 Allowed path roots: ~/.cache/agent-tmp/<x>, ~/.cache/claude-tmp/<x>, ~/.cache/sift-la/<x>
@@ -36,6 +49,11 @@ plain subdirectories, at most 16 MiB in total (a __pycache__ of .pyc/.pyo has no
 symlinks, tracked paths, anything under .git or a nested repository, paths outside a git work tree,
 glob characters, and secret-like names (.env*, *.pem, *.key, credentials*, *secret*, id_*).
 
+Convention: one owner root per task or agent, `root=$(agent-clean claim --project <repo> --task <x>)`
+(~/.cache/agent-tmp/<project>/<task>-<random>/), used as TMPDIR and for bind data. Sweeps only
+ever discover roots through that marker or an explicit --owner-root; volumes and services are
+never touched, and anything in use is kept for a later sweep.
+
 Label ownership for Docker: create disposable objects with
   docker run --label agent-clean.owner-root=<owner root> ...
   docker build --label agent-clean.owner-root=<owner root> ...
@@ -46,6 +64,8 @@ audit/test/bench/acceptance/cache/build token. Volumes are never removed.
 """
 import os
 import argparse
+import secrets
+import time
 import fcntl
 import json
 import re
@@ -602,6 +622,290 @@ def clean_networks(argv):
             if lease is not None:
                 lease.close()
 
+MARKER = ".agent-clean-owner.json"
+LOG = HOME / ".local/state/agent-clean/agent-clean.log"
+LOG_CAP = 256 * 1024
+SHELLS = frozenset({"sh", "bash", "zsh", "dash", "fish", "env", "timeout", "nice", "ionice",
+                    "setsid", "agent-clean", "python3", "python", "uv", "mise"})
+
+
+def label_roots():
+    return [root for root in TMP_ROOTS if root.name in ("agent-tmp", "claude-tmp")]
+
+
+def proc_start(pid):
+    """Kernel start time of `pid` (field 22 of /proc/pid/stat), or None when it is gone."""
+    try:
+        data = Path(f"/proc/{pid}/stat").read_text()
+        return int(data[data.rindex(")") + 2:].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def proc_comm(pid):
+    try:
+        return Path(f"/proc/{pid}/comm").read_text().strip()
+    except OSError:
+        return None
+
+
+def proc_ppid(pid):
+    try:
+        data = Path(f"/proc/{pid}/stat").read_text()
+        return int(data[data.rindex(")") + 2:].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def creator_pid():
+    """The long-lived agent process: $CLAUDE_PID when it is one of our ancestors, else the nearest
+    ancestor that is not a shell or wrapper."""
+    ancestors, pid = [], os.getppid()
+    while pid and pid > 1 and len(ancestors) < 64:
+        ancestors.append(pid)
+        pid = proc_ppid(pid)
+    claimed = os.environ.get("CLAUDE_PID", "")
+    if claimed.isdigit() and int(claimed) in ancestors:
+        return int(claimed)
+    for pid in ancestors:
+        if proc_comm(pid) not in SHELLS:
+            return pid
+    return ancestors[0] if ancestors else os.getppid()
+
+
+def read_marker(root):
+    """The validated owner marker of `root`, or None. Any doubt means no proof of ownership."""
+    path = root / MARKER
+    try:
+        info = path.lstat()
+        root_info = root.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022
+                or info.st_size > 65536 or not stat.S_ISDIR(root_info.st_mode)
+                or root_info.st_uid != os.getuid() or root_info.st_mode & 0o022):
+            return None
+        marker = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(marker, dict) or marker.get("schema") != 1 or marker.get("uid") != os.getuid()
+            or not isinstance(marker.get("pid"), int) or isinstance(marker.get("pid"), bool)
+            or not isinstance(marker.get("created"), (int, float))
+            or not all(marker.get(key) is None or isinstance(marker.get(key), str)
+                       for key in ("session_id", "agent_id"))
+            or not (marker.get("pid_start") is None or isinstance(marker.get("pid_start"), int))
+            or not (marker.get("ended") is None or isinstance(marker.get("ended"), (int, float)))):
+        return None
+    return marker
+
+
+def write_marker(root, marker):
+    temporary = root / f".{MARKER}.{os.getpid()}"
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        json.dump(marker, handle)
+    os.replace(temporary, root / MARKER)
+
+
+def creator_alive(marker):
+    start = proc_start(marker["pid"])
+    return start is not None and (marker.get("pid_start") is None or marker["pid_start"] == start)
+
+
+def slug(value):
+    value = re.sub(r"[^A-Za-z0-9_.-]+", "-", value).strip("-.")[:48]
+    return value or "task"
+
+
+def claim(argv):
+    parser = argparse.ArgumentParser(prog="agent-clean claim")
+    parser.add_argument("--project", help="project name (default: the current git work tree's name)")
+    parser.add_argument("--task", help="task or agent label for the directory name")
+    parser.add_argument("--agent", default=os.environ.get("CLAUDE_CODE_AGENT_ID"),
+                        help="subagent id, so its SubagentStop hook sweeps this root")
+    parser.add_argument("--session", default=os.environ.get("CLAUDE_CODE_SESSION_ID"))
+    parser.add_argument("dir", nargs="?")
+    options = parser.parse_args(argv)
+    if options.dir:
+        root = Path(os.path.realpath(os.path.expanduser(options.dir)))
+    else:
+        project = options.project
+        if not project:
+            top = git_toplevel(Path.cwd())
+            project = top.name if top else Path.cwd().name
+        session = (options.session or "nosession")[:8]
+        name = f"{slug(options.task or session)}-{secrets.token_hex(3)}"
+        root = Path(os.path.realpath(label_roots()[0])) / slug(project) / name
+    if not any(Path(os.path.realpath(r)) in root.parents for r in label_roots()):
+        fail("refused: an owner root must be below ~/.cache/agent-tmp or ~/.cache/claude-tmp")
+    root.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    root.mkdir(exist_ok=True, mode=0o700)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        fail("refused: owner root must be an owned, non-shared directory")
+    existing = read_marker(root)
+    if (root / MARKER).exists() and existing is None:
+        fail("refused: owner root has an invalid marker")
+    if existing and existing.get("session_id") not in (None, options.session):
+        fail("refused: owner root is claimed by another session")
+    pid = creator_pid()
+    write_marker(root, {"schema": 1, "uid": os.getuid(), "pid": pid, "pid_start": proc_start(pid),
+                        "comm": proc_comm(pid), "session_id": options.session, "agent_id": options.agent,
+                        "created": existing["created"] if existing else time.time(), "ended": None})
+    print(root)
+
+
+def docker_lines(arguments):
+    """Output lines of a docker listing; [] if docker is not installed; None if it failed."""
+    try:
+        result = subprocess.run(["docker", *arguments], capture_output=True, text=True, timeout=60)
+    except FileNotFoundError:
+        return []
+    except subprocess.TimeoutExpired:
+        return None
+    return None if result.returncode else result.stdout.split()
+
+
+def attempt(action, *arguments):
+    """Run one cleanup step; a refusal (fail() exits) only skips that step."""
+    try:
+        action(*arguments)
+        return True
+    except SystemExit as error:
+        return error.code in (0, None)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"agent-clean: step failed: {error}", file=sys.stderr)
+        return False
+
+
+def sweep_root(owner, dry, running_ok):
+    """Remove one owner root's label-owned Docker objects, then the root. True when fully removed."""
+    label = f"label={OWNER_LABEL}={owner}"
+    containers = docker_lines(["ps", "-a", "--filter", label, "--format", "{{.Names}}"])
+    networks = docker_lines(["network", "ls", "--filter", label, "--format", "{{.Name}}"])
+    images = docker_lines(["image", "ls", "--filter", label, "--format", "{{.Repository}}:{{.Tag}}"])
+    if containers is None or networks is None or images is None:
+        print(f"kept    {owner}: Docker listing failed, ownership of its objects is unknown", file=sys.stderr)
+        return False
+    clean = True
+    for name in containers:
+        clean &= attempt(clean_containers, [name], dry, running_ok, str(owner))
+    if not clean:
+        print(f"kept    {owner}: an owned container remains; its networks and images are kept too",
+              file=sys.stderr)
+        return False
+    for name in networks:
+        # Name the owned containers too, so a dry run (where they still exist) proves the endpoints.
+        clean &= attempt(clean_containers, containers, dry, running_ok, str(owner), [name])
+    for ref in images:
+        if ref.startswith("<none>") or ref.endswith(":<none>"):
+            print(f"kept    untagged image labeled for {owner}", file=sys.stderr)
+            clean = False
+            continue
+        clean &= attempt(clean_containers, [], dry, running_ok, str(owner), (), [ref])
+    if not clean:
+        print(f"kept    {owner}: some owned Docker objects remain", file=sys.stderr)
+        return False
+    return attempt(clean_paths, [str(owner)], dry)
+
+
+def claimed_roots():
+    """Every directory below agent-tmp/claude-tmp carrying a valid marker (not descending into one)."""
+    found = []
+    for base in label_roots():
+        base = Path(os.path.realpath(base))
+        if not base.is_dir():
+            continue
+        for dirpath, dirs, files in os.walk(base):
+            here = Path(dirpath)
+            if MARKER in files and here != base:
+                marker = read_marker(here)
+                if marker is not None:
+                    found.append((here, marker))
+                dirs[:] = []
+                continue
+            depth = len(here.relative_to(base).parts)
+            dirs[:] = [] if depth >= 5 else [d for d in dirs if d not in (".git", "node_modules", "target")]
+    return found
+
+
+def duration(text):
+    match = re.fullmatch(r"(\d+)([smhd])", text)
+    if not match:
+        raise argparse.ArgumentTypeError("use e.g. 30m, 24h, 7d")
+    return int(match[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[match[2]]
+
+
+def sweep(argv, dry, running_ok):
+    parser = argparse.ArgumentParser(prog="agent-clean sweep")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--owner-root")
+    mode.add_argument("--session")
+    mode.add_argument("--stale", action="store_true")
+    parser.add_argument("--agent", help="with --session: only roots claimed by this subagent")
+    parser.add_argument("--older-than", type=duration, default=duration("24h"))
+    parser.add_argument("--mark-ended", action="store_true",
+                        help="with --session: record the roots as ended first, so the stale sweep "
+                        "retries any that are still in use")
+    options = parser.parse_args(argv)
+    if options.owner_root:
+        if not sweep_root(allowed_path(options.owner_root), dry, running_ok):
+            sys.exit(1)
+        return
+    now, swept, kept = time.time(), 0, 0
+    for root, marker in claimed_roots():
+        if options.session:
+            if marker.get("session_id") != options.session or (
+                    options.agent and marker.get("agent_id") != options.agent):
+                continue
+            if options.mark_ended and not dry and marker.get("ended") is None:
+                marker["ended"] = time.time()
+                write_marker(root, marker)
+        elif marker.get("ended") is None and (creator_alive(marker)
+                                              or now - marker["created"] < options.older_than):
+            continue
+        if sweep_root(root, dry, running_ok):
+            swept += 1
+        else:
+            kept += 1
+    print(f"sweep: {swept} root(s) {'would be ' if dry else ''}removed, {kept} kept")
+
+
+def open_log():
+    LOG.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        if LOG.stat().st_size > LOG_CAP:
+            os.replace(LOG, LOG.with_name(LOG.name + ".1"))
+    except FileNotFoundError:
+        pass
+    return open(LOG, "a", buffering=1)
+
+
+def hook(argv, dry):
+    """Claude Code hook entry: quick, never blocking, always exit 0."""
+    try:
+        payload = json.loads(sys.stdin.read(1048576) or "{}")
+        event = payload.get("hook_event_name")
+        session = payload.get("session_id")
+        agent = payload.get("agent_id") if event == "SubagentStop" else None
+        if event not in ("SessionEnd", "SubagentStop") or not isinstance(session, str) or not session:
+            return
+        if event == "SubagentStop" and not (isinstance(agent, str) and agent):
+            return
+        selector = ["--session", session] + (["--agent", agent] if agent else [])
+        if dry:
+            sweep(selector, True, False)
+            return
+        # The walk and Docker calls are slow; SessionEnd has a 1.5 s budget, so detach them.
+        log = open_log()
+        log.write(f"=== {time.strftime('%Y-%m-%dT%H:%M:%S')} hook {event} {' '.join(selector)}\n")
+        subprocess.Popen([sys.executable, os.path.realpath(__file__), "sweep", *selector, "--mark-ended"],
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                         start_new_session=True, cwd="/")
+    except Exception as error:  # A hook must never break the session.
+        try:
+            open_log().write(f"hook error: {error!r}\n")
+        except OSError:
+            pass
+
 
 def main(argv):
     if argv and argv[0] == "network":
@@ -609,9 +913,23 @@ def main(argv):
         return
     dry = "--dry-run" in argv
     running_ok = "--running" in argv
-    args = [a for a in argv if a not in ("--dry-run", "--running")]
+    args = [a for a in argv if a not in ("--dry-run", "--running", "--log")]
+    if args[:1] == ["hook"]:
+        hook(args[1:], dry)
+        return
+    if "--log" in argv:
+        log = open_log()
+        log.write(f"=== {time.strftime('%Y-%m-%dT%H:%M:%S')} {' '.join(argv)}\n")
+        sys.stdout = sys.stderr = log
+    if args[:1] == ["claim"]:
+        claim(args[1:])
+        return
+    if args[:1] == ["sweep"]:
+        sweep(args[1:], dry, running_ok)
+        return
     if len(args) < 2 or args[0] not in ("path", "docker"):
-        fail("usage: agent-clean [--dry-run] path PATH... | [--dry-run] [--running] docker NAME...")
+        fail("usage: agent-clean [--dry-run] path PATH... | [--dry-run] [--running] docker NAME... | "
+             "claim | sweep | hook")
     if args[0] == "path":
         clean_paths(args[1:], dry)
     else:

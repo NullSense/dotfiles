@@ -87,6 +87,12 @@ Fix a bug → write a regression test immediately (TDD preferred).
   secret-like ones. Label containers, networks and images you create
   (`docker run|build|network create --label agent-clean.owner-root=<agent-scratch-dir>`) so
   `docker --owner-root` can prove ownership without a bind; `--image <ref>` removes a labeled image.
+  Convention: start each task with `root=$(agent-clean claim --project <repo> --task <x>)` (pass
+  `--agent <id>` when you know your subagent id), use it as `TMPDIR` and for bind data, and label
+  Docker objects with that exact path. Cleanup is automatic: SessionEnd/SubagentStop hooks and an
+  hourly `agent-clean-sweep.timer` sweep claimed roots whose session ended or whose creator is gone
+  (`agent-clean sweep --owner-root|--session|--stale`, log under `~/.local/state/agent-clean/`).
+  The sweep is a safety net: still remove what you create before reporting done.
   For a new project's or branch's disposable stack, use `agent-clean [--running] docker
   --owner-root <agent-scratch-dir> <names…>`. Keep its bind data in that owned scratch directory
   and use audit/test/bench/build names; the tool verifies ownership instead of requiring a new

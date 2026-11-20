@@ -56,6 +56,14 @@ Taken (non-exhaustive): SUPER+ALT+ C=Capture · D=Dictation · V=Voice menu · R
 ## Testing
 Fix a bug → write a regression test immediately (TDD preferred).
 
+Frontload implementation and review before compiling. Run the affected tests with explicit
+selectors. Coordinate one heavy build at a time across cooperating agents and reuse its target
+and binaries. If memory pressure builds, cancel redundant jobs and retain their disk artifacts.
+A suspended compiler still holds RAM.
+
+Use the existing Gemma serving instance. Run model comparisons sequentially on one server.
+Changing a shared service for a comparison requires an agreed maintenance window.
+
 ## Ephemeral scripts and artifacts
 - Investigation scripts, probes, one-off migrations, temporary fixtures, debug harnesses, and
   generated reports are ephemeral by default. Delete them before finishing the task.

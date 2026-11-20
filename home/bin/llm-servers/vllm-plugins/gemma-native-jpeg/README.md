@@ -12,6 +12,6 @@ docker run --rm --entrypoint python3 embeddinggemma2-native-jpeg:qualified \
   -m unittest discover -s /opt/gemma-native-jpeg/tests -v
 ```
 
-Select the image with the existing launcher's `VLLM_IMAGE` option. The regular launcher removes a container whose name matches `CONTAINER_NAME` before starting. For an isolated comparison, choose an unused name and loopback port and set an owned `VLLM_CACHE_HOST`. Changing the image tag on the deployment belongs to the service operator.
+Select the image with the existing launcher's `VLLM_IMAGE` option. The regular launcher removes a container whose name matches `CONTAINER_NAME` before starting. Benchmark one Gemma server at a time. The service operator can schedule a sequential comparison, record the current image and restore it after the run. If the shared server must stay available, use its existing endpoint for measurements of the deployed image.
 
 At this vLLM pin, the outer cache hash includes the model and input modality. Its nested raw-byte hash uses a different tag for a tensor and a PIL image. A new process has a fresh processor cache. Use separate cache namespaces if an external cache is introduced. Requalify this plugin on any change to the service image, model, media contract or cache implementation.

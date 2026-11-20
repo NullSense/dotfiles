@@ -183,7 +183,6 @@ prefix_rule(pattern=["cargo", "clippy", "-p", "sift-api", "-p", "sift-engine", "
 prefix_rule(pattern=["cp", "--parents", "docs/plans/platform/search-results-pipeline-consolidation.md", "/home/nullsense/.cache/claude-tmp/claude-1000/-home-nullsense-Programming-sift/347476cd-1275-428c-be42-6450aeac939a/scratchpad/wt-107"], decision="allow")
 prefix_rule(pattern=["git", "add", "docs/plans/platform/search-results-pipeline-consolidation.md", "sift-api/src/services/grouping.rs", "sift-api/src/services/score_post.rs", "sift-engine/src/source/github/pulls.rs"], decision="allow")
 prefix_rule(pattern=["git", "push", "origin", "chore/platform-hardening-batch"], decision="allow")
-prefix_rule(pattern=["git", "worktree", "add", "-b", "review/pr107-standards-fixes", "/home/nullsense/Programming/sift/graphify-out/pr107-fixes", "0a87ca3de8bb85cf5f8132fe7289b61d374b0c28"], decision="allow")
 prefix_rule(pattern=["gh", "api"], decision="allow")
 prefix_rule(pattern=["env"], decision="allow")
 prefix_rule(pattern=["cargo", "fmt", "--all"], decision="allow")

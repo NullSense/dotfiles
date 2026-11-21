@@ -2,9 +2,12 @@
 """Keep build output, dependency trees and agent worktrees out of snapper snapshots.
 
 Snapper snapshots a subvolume but never descends into nested subvolumes. This turns
-regenerable directories (Cargo `target/`, `node_modules`, Python venvs, tool caches and
-agent worktree containers) under the scanned roots into their own subvolumes, so an
-hourly /home snapshot never pins gigabytes of build artifacts.
+regenerable directories into their own subvolumes, so an hourly /home snapshot never
+pins gigabytes of build artifacts:
+  * by name (NAME_RE): node_modules, venvs, framework/tool caches, agent worktree dirs;
+  * by name + marker (MARKERS): Cargo `target/`, CMake/Ninja `build/`, plain `venv/`;
+  * model-weight dirs (`models/`, `checkpoints/`, `weights/` holding a >=50MB weight file);
+  * fixed home stores (STORES): game installs/downloads, package and model caches.
 
 Conversion is unprivileged: create a subvolume beside the directory, reflink-copy the
 contents (metadata only on btrfs), swap the names, then delete the old directory. A
@@ -15,27 +18,71 @@ Usage: snapper-exclude-builds [--dry-run] [ROOT ...]   (default roots: ~/Program
 """
 import fcntl
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
 
-NAMES = {
-    "node_modules", ".venv", ".next", ".turbo", ".parcel-cache", ".pytest_cache",
-    ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".gradle",
+# Directory names that are always regenerable build/dependency/cache trees.
+NAME_RE = re.compile(
+    r"^(node_modules|\.venv|\.next|\.nuxt|\.svelte-kit|\.angular|\.expo|\.turbo"
+    r"|\.parcel-cache|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.tox|\.nox|\.gradle"
+    r"|\.dart_tool|\.terraform|\.stack-work|elm-stuff|\.zig-cache|zig-out|\.pnpm-store"
+    r"|\.[\w.-]+-worktrees)$"
+)
+# Names that are candidates only when a marker proves what they are.
+MARKERS = {
+    "venv": ("pyvenv.cfg",),
+    "target": ("CACHEDIR.TAG", ".rustc_info.json"),
+    "build": ("CMakeCache.txt", "build.ninja", "CACHEDIR.TAG"),
 }
+# Model-weight directories: re-downloadable, large, and churned by swaps.
+WEIGHTS_RE = re.compile(r"^(models|checkpoints|weights)$")
+WEIGHT_FILE_RE = re.compile(r"\.(safetensors|gguf|ckpt|pt|pth|onnx)$")
+MIN_WEIGHT_BYTES = 50 * 1024 * 1024
 WORKTREE_CONTAINERS = ("/.claude/worktrees",)
+
+# Fixed home stores (game installs/downloads, package caches, model stores),
+# converted directly without a tree walk. Relative to $HOME.
+STORES = (
+    "Games", "Downloads/Game Downloads",
+    ".bun/install/cache", ".local/share/pnpm", ".local/share/uv", "go/pkg/mod",
+    ".m2/repository", ".gradle/caches", ".nuget/packages",
+    ".ollama/models", ".local/share/lutris/runners",
+)
+
+
+def holds_weights(path: str) -> bool:
+    for dirpath, dirnames, filenames in os.walk(path):
+        if dirpath.count(os.sep) - path.count(os.sep) >= 2:
+            dirnames[:] = []
+        for f in filenames:  # one real weight file (not a small test fixture)
+            if WEIGHT_FILE_RE.search(f):
+                try:
+                    if os.path.getsize(os.path.join(dirpath, f)) >= MIN_WEIGHT_BYTES:
+                        return True
+                except OSError:
+                    pass
+    return False
 
 
 def is_candidate(path: str, name: str) -> bool:
-    if name in NAMES:
+    if NAME_RE.match(name) or path.endswith(WORKTREE_CONTAINERS):
         return True
-    if name == "venv":
-        return os.path.exists(os.path.join(path, "pyvenv.cfg"))
-    if name == "target":
-        return any(os.path.exists(os.path.join(path, f)) for f in ("CACHEDIR.TAG", ".rustc_info.json"))
-    if path.endswith(WORKTREE_CONTAINERS):
-        return True
-    return name.startswith(".") and name.endswith("-worktrees")
+    if name in MARKERS:
+        return any(os.path.exists(os.path.join(path, f)) for f in MARKERS[name])
+    return bool(WEIGHTS_RE.match(name)) and holds_weights(path)
+
+
+def force_rmtree(path: str) -> None:
+    """rmtree that also clears read-only trees (e.g. Go's module cache)."""
+    def unlock(func, p, _exc):
+        os.chmod(os.path.dirname(p), stat.S_IRWXU)
+        if os.path.isdir(p) and not os.path.islink(p):
+            os.chmod(p, stat.S_IRWXU)
+        func(p)
+    shutil.rmtree(path, onexc=unlock)
 
 
 def is_subvolume(path: str) -> bool:
@@ -129,7 +176,7 @@ def convert(path: str) -> str:
         os.rmdir(path)                           # ... then removes it
         os.rename(old, path)
         return f"fail copy (restored): {copied.stderr.strip()[:200]}"
-    shutil.rmtree(old)
+    force_rmtree(old)
     return "converted"
 
 
@@ -139,6 +186,10 @@ def main(argv):
         os.path.expanduser("~/Programming"), os.path.expanduser("~/Documents")]
     roots = [r for r in roots if os.path.isdir(r)]
     candidates = find_candidates(roots)
+    if not any(not a.startswith("--") for a in argv):
+        home = os.path.expanduser("~")
+        candidates += [p for p in (os.path.join(home, s) for s in STORES)
+                       if os.path.isdir(p) and not os.path.islink(p) and not is_subvolume(p)]
     used = paths_in_use() if candidates else set()
     converted = skipped = 0
     for path in candidates:

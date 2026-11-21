@@ -26,6 +26,16 @@ deletes only inside fixed roots, only things no running process is using:
   agent-clean sweep --stale [--older-than 24h]
                                     sweep claimed roots marked ended, or whose creator process is gone
                                     and that are older than the threshold
+  agent-clean sweep --processes [--loop-age 2h]
+                                    reap stale agent process trees (also run by --stale): an agent's
+                                    own `sh|bash|zsh -c` running a polling loop (until/while + sleep,
+                                    only sleep/grep/pgrep/test children) older than --loop-age, or
+                                    whose session ended; orphaned cargo/nextest/test binaries in a
+                                    deleted worktree. Never: other users, args/cwd matching
+                                    ~/.config/agent-clean/process-exclude.conf (default `oracle`),
+                                    claude/codex/herdr, docker, databases, sift-run-*, foreground
+                                    TTY jobs. SIGTERM to the process group, SIGKILL after 5 s; each
+                                    reap is logged to ~/.local/state/agent-clean/processes.log
   agent-clean hook                  Claude Code SessionEnd/SubagentStop hook (JSON on stdin): starts a
                                     detached `sweep --session ID [--agent ID] --mark-ended`; never fails
   agent-clean --log ...             append output to ~/.local/state/agent-clean/agent-clean.log
@@ -834,12 +844,340 @@ def duration(text):
     return int(match[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[match[2]]
 
 
+# ---- Stale agent processes ---------------------------------------------------------------------
+# A process tree is reaped only when its root is an agent's own `sh|bash|zsh -c` (a Claude Code
+# shell carries ~/.claude/shell-snapshots/ in its arguments; a Codex shell is a `-c` child of
+# codex) and either the tree is a polling loop older than --loop-age, or the session that started
+# it has ended. Orphaned cargo/nextest/test binaries running in a deleted worktree are reaped too.
+# Every member of a tree must pass the protections below, or the whole tree is kept.
+PROCESS_EXCLUDE = HOME / ".config/agent-clean/process-exclude.conf"
+PROCESS_EXCLUDE_DEFAULT = ("oracle",)
+PROCESS_LOG = HOME / ".local/state/agent-clean/processes.log"
+ENDED_SESSIONS = HOME / ".local/state/agent-clean/ended-sessions.jsonl"
+CLAUDE_SNAPSHOT = "/.claude/shell-snapshots/"
+LOOP_CHILDREN = frozenset({"sleep", "grep", "egrep", "fgrep", "pgrep", "test", "["})
+AGENT_COMMS = ("claude", "codex", "herdr")
+DOCKER_COMMS = ("docker", "dockerd", "containerd", "containerd-shim", "runc", "buildkitd",
+                "rootlesskit")
+DATABASE_COMMS = frozenset({"postgres", "postmaster", "psql", "pg_ctl", "mysqld", "mariadbd",
+                            "redis-server", "valkey-server", "mongod", "qdrant", "clickhouse",
+                            "etcd", "sqlite3", "duckdb"})
+CARGO_COMMS = frozenset({"cargo", "cargo-nextest", "rustc", "rustdoc"})
+REAP_GRACE = 5.0
+
+
+def uptime():
+    """Seconds since boot; tests replace it to age processes without waiting."""
+    return float(Path("/proc/uptime").read_text().split()[0])
+
+
+def process_exclusions():
+    """Case-insensitive substrings that protect a process tree (args or cwd). One per line, `#`
+    comments; a missing file means the default list (`oracle`)."""
+    try:
+        text = PROCESS_EXCLUDE.read_text()
+    except FileNotFoundError:
+        return list(PROCESS_EXCLUDE_DEFAULT)
+    return [line.split("#", 1)[0].strip().lower() for line in text.splitlines()
+            if line.split("#", 1)[0].strip()]
+
+
+def read_proc(pid):
+    """One process's facts from /proc, or None when it is gone or unreadable."""
+    base = Path(f"/proc/{pid}")
+    try:
+        stat_text = (base / "stat").read_text()
+        fields = stat_text[stat_text.rindex(")") + 2:].split()
+        status = (base / "status").read_text()
+        uids = next(line.split()[1:3] for line in status.splitlines() if line.startswith("Uid:"))
+        args = (base / "cmdline").read_bytes().split(b"\0")
+    except (OSError, ValueError, StopIteration):
+        return None
+    try:
+        cwd = os.readlink(base / "cwd")
+    except OSError:
+        cwd = ""
+    try:
+        exe = os.readlink(base / "exe")
+    except OSError:
+        exe = ""
+    return {
+        "pid": pid, "ppid": int(fields[1]), "pgid": int(fields[2]), "sid": int(fields[3]),
+        "tty": int(fields[4]), "tpgid": int(fields[5]), "start": int(fields[19]),
+        "uids": [int(u) for u in uids], "comm": stat_text[stat_text.index("(") + 1:stat_text.rindex(")")],
+        "args": [a.decode(errors="replace") for a in args if a], "cwd": cwd, "exe": exe,
+    }
+
+
+def proc_environ(pid):
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return {}
+    env = {}
+    for item in raw.split(b"\0"):
+        key, sep, value = item.partition(b"=")
+        if sep:
+            env[key.decode(errors="replace")] = value.decode(errors="replace")
+    return env
+
+
+def process_table():
+    table = {}
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            info = read_proc(int(entry.name))
+            if info is not None:
+                table[info["pid"]] = info
+    return table
+
+
+def descendants(table, root):
+    children = {}
+    for info in table.values():
+        children.setdefault(info["ppid"], []).append(info["pid"])
+    tree, stack = [], [root]
+    while stack:
+        pid = stack.pop()
+        tree.append(pid)
+        stack.extend(sorted(children.get(pid, [])))
+    return tree
+
+
+def is_shell_c(info):
+    if os.path.basename(info["comm"]) not in ("sh", "bash", "zsh", "dash"):
+        return False
+    return any(re.fullmatch(r"-[a-z]*c[a-z]*", a) for a in info["args"][1:3])
+
+
+def agent_shell_kind(table, info):
+    """'claude' / 'codex' when `info` is the top of an agent's own `-c` shell, else None."""
+    if not is_shell_c(info):
+        return None
+    joined = " ".join(info["args"])
+    parent = table.get(info["ppid"])
+    if CLAUDE_SNAPSHOT in joined:
+        if parent and is_shell_c(parent) and CLAUDE_SNAPSHOT in " ".join(parent["args"]):
+            return None  # a forked subshell of the real root
+        return "claude"
+    if parent and parent["comm"].startswith("codex"):
+        return "codex"
+    if parent is None or parent["comm"] in ("systemd", "init"):
+        if any(key.startswith("CODEX_") for key in proc_environ(info["pid"])):
+            return "codex"
+    return None
+
+
+def ended_sessions():
+    """Session ids whose SessionEnd the hook recorded (a /clear keeps the process; not counted)."""
+    ended = set()
+    try:
+        lines = ENDED_SESSIONS.read_text().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and isinstance(record.get("session"), str) \
+                and record.get("reason") != "clear":
+            ended.add(record["session"])
+    for _, marker in claimed_roots():
+        if marker.get("ended") is not None and marker.get("agent_id") is None \
+                and marker.get("session_id"):
+            ended.add(marker["session_id"])
+    return ended
+
+
+def session_ended(table, info, kind, ended):
+    """The agent that owns this shell is gone, or recorded its SessionEnd."""
+    env = proc_environ(info["pid"])
+    if env.get("CLAUDE_CODE_SESSION_ID") in ended:
+        return "session ended (SessionEnd recorded)"
+    owner = env.get("CLAUDE_PID", "")
+    if kind == "claude" and owner.isdigit():
+        start = proc_start(int(owner))
+        if start is None or start > info["start"]:
+            return f"session ended (agent pid {owner} gone)"
+        return None
+    parent = table.get(info["ppid"])
+    if parent is None or not parent["comm"].startswith(AGENT_COMMS):
+        return "session ended (agent parent gone)"
+    return None
+
+
+def protection(info, exclusions, me):
+    """Why this process must never be signalled, or None."""
+    if info["uids"][0] != os.getuid() or info["uids"][1] != os.getuid():
+        return "another user"
+    if info["pid"] in me:
+        return "agent-clean itself or its caller"
+    comm = info["comm"]
+    exe = os.path.basename(info["exe"].removesuffix(" (deleted)"))
+    if comm.startswith(AGENT_COMMS) or exe.startswith(AGENT_COMMS):
+        return "agent process"
+    if comm.startswith(DOCKER_COMMS) or exe.startswith(DOCKER_COMMS):
+        return "docker"
+    if comm in DATABASE_COMMS or exe in DATABASE_COMMS:
+        return "database"
+    text = " ".join(info["args"]).lower()
+    if "sift-run-" in text or "sift-run-" in comm:
+        return "sift-run"
+    for needle in exclusions:
+        if needle in text or needle in info["cwd"].lower():
+            return f"excluded ({needle})"
+    if info["tty"] and info["pgid"] == info["tpgid"]:
+        return "foreground TTY"
+    return None
+
+
+def polling_loop(table, root, tree):
+    text = " ".join(table[root]["args"])
+    if not (re.search(r"\b(until|while)\b", text) and re.search(r"\bsleep\b", text)):
+        return False
+    for pid in tree[1:]:
+        info = table[pid]
+        if info["args"] == table[root]["args"]:
+            continue  # a forked subshell evaluating the same loop
+        if os.path.basename(info["comm"]) not in LOOP_CHILDREN:
+            return False
+    return True
+
+
+def deleted_worktree_cwd(cwd):
+    if not cwd.endswith(" (deleted)"):
+        return False
+    path = Path(cwd.removesuffix(" (deleted)"))
+    return any(root in path.parents for root in worktree_roots())
+
+
+def stale_processes(loop_age, table=None):
+    """[(root pid, tree pids, reason)] to reap, plus [(pid, reason)] kept for a protection."""
+    table = process_table() if table is None else table
+    exclusions = process_exclusions()
+    me, pid = {os.getpid()}, os.getpid()
+    while pid and pid > 1 and len(me) < 64:
+        pid = proc_ppid(pid)
+        if pid:
+            me.add(pid)
+    ended = None
+    now = uptime()
+    ticks = os.sysconf("SC_CLK_TCK")
+    reap, kept, claimed = [], [], set()
+    for info in sorted(table.values(), key=lambda item: item["pid"]):
+        if info["pid"] in claimed or info["uids"][0] != os.getuid():
+            continue
+        age = now - info["start"] / ticks
+        reason = None
+        kind = agent_shell_kind(table, info)
+        tree = descendants(table, info["pid"])
+        if kind:
+            if polling_loop(table, info["pid"], tree) and age > loop_age:
+                reason = f"{kind} polling loop older than {int(loop_age)}s"
+            else:
+                if ended is None:
+                    ended = ended_sessions()
+                reason = session_ended(table, info, kind, ended)
+        elif (info["comm"] in CARGO_COMMS or "/target/" in info["exe"]) \
+                and deleted_worktree_cwd(info["cwd"]):
+            parent = table.get(info["ppid"])
+            if parent is None or not parent["comm"].startswith(AGENT_COMMS):
+                reason = "orphaned cargo/test process in a deleted worktree"
+        if reason is None:
+            continue
+        guard = next(((p, why) for p in tree if p in table
+                      for why in [protection(table[p], exclusions, me)] if why), None)
+        if guard:
+            kept.append((info["pid"], f"{reason}; kept: pid {guard[0]} is protected ({guard[1]})"))
+            continue
+        claimed.update(tree)
+        reap.append((info["pid"], tree, reason, age))
+    return reap, kept, table
+
+
+def log_process(record):
+    try:
+        PROCESS_LOG.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            if PROCESS_LOG.stat().st_size > LOG_CAP:
+                os.replace(PROCESS_LOG, PROCESS_LOG.with_name(PROCESS_LOG.name + ".1"))
+        except FileNotFoundError:
+            pass
+        with open(PROCESS_LOG, "a") as log:
+            log.write(json.dumps(record) + "\n")
+    except OSError as error:
+        print(f"agent-clean: could not log reap: {error}", file=sys.stderr)
+
+
+def still_running(pid, start):
+    """The same process (start time unchanged) is alive and not a zombie awaiting its parent."""
+    try:
+        data = Path(f"/proc/{pid}/stat").read_text()
+        fields = data[data.rindex(")") + 2:].split()
+        return fields[0] not in ("Z", "X") and int(fields[19]) == start
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def signal_tree(table, root, tree, sig):
+    """Signal the root's process group when every member belongs to the tree, plus every tree pid
+    whose start time still matches (never a reused pid)."""
+    live = [p for p in tree if still_running(p, table[p]["start"])]
+    group = table[root]["pgid"]
+    members = [p for p, info in table.items() if info["pgid"] == group]
+    if group == root and set(members) <= set(tree) and still_running(root, table[root]["start"]):
+        try:
+            os.killpg(group, sig)
+        except ProcessLookupError:
+            pass
+    for pid in live:
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+    return [p for p in live if still_running(p, table[p]["start"])]
+
+
+def reap_processes(dry, loop_age, grace=None):
+    import signal as signals
+    grace = REAP_GRACE if grace is None else grace
+    reap, kept, table = stale_processes(loop_age)
+    for pid, why in kept:
+        print(f"kept    pid {pid}: {why}")
+    for root, tree, reason, age in reap:
+        args = " ".join(table[root]["args"])
+        shown = args if len(args) <= 300 else args[:297] + "..."
+        print(f"{'would reap' if dry else 'reaping'} pid {root} (+{len(tree) - 1} child(ren), "
+              f"age {age / 3600:.1f}h): {reason}: {shown}")
+        if dry:
+            continue
+        signal_tree(table, root, tree, signals.SIGTERM)
+        deadline = time.monotonic() + grace
+        survivors = [p for p in tree if still_running(p, table[p]["start"])]
+        while survivors and time.monotonic() < deadline:
+            time.sleep(0.1)
+            survivors = [p for p in survivors if still_running(p, table[p]["start"])]
+        signal_name = "SIGTERM"
+        if survivors:
+            signal_tree(table, root, survivors, signals.SIGKILL)
+            signal_name = "SIGKILL"
+        log_process({"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "pid": root, "tree": tree,
+                     "age_s": round(age), "reason": reason, "signal": signal_name,
+                     "cwd": table[root]["cwd"], "args": args[:4000]})
+    print(f"processes: {len(reap)} tree(s) {'would be ' if dry else ''}reaped, {len(kept)} kept")
+
+
 def sweep(argv, dry, running_ok):
     parser = argparse.ArgumentParser(prog="agent-clean sweep")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--owner-root")
     mode.add_argument("--session")
-    mode.add_argument("--stale", action="store_true")
+    mode.add_argument("--stale", action="store_true",
+                      help="stale claimed roots, then stale agent processes")
+    mode.add_argument("--processes", action="store_true", help="only stale agent processes")
+    parser.add_argument("--loop-age", type=duration, default=duration("2h"),
+                        help="age past which an agent polling loop is reaped")
     parser.add_argument("--agent", help="with --session: only roots claimed by this subagent")
     parser.add_argument("--older-than", type=duration, default=duration("24h"))
     parser.add_argument("--mark-ended", action="store_true",
@@ -849,6 +1187,9 @@ def sweep(argv, dry, running_ok):
     if options.owner_root:
         if not sweep_root(allowed_path(options.owner_root), dry, running_ok):
             sys.exit(1)
+        return
+    if options.processes:
+        reap_processes(dry, options.loop_age)
         return
     now, swept, kept = time.time(), 0, 0
     for root, marker in claimed_roots():
@@ -867,6 +1208,8 @@ def sweep(argv, dry, running_ok):
         else:
             kept += 1
     print(f"sweep: {swept} root(s) {'would be ' if dry else ''}removed, {kept} kept")
+    if options.stale:
+        reap_processes(dry, options.loop_age)
 
 
 def open_log():
@@ -891,6 +1234,18 @@ def hook(argv, dry):
         if event == "SubagentStop" and not (isinstance(agent, str) and agent):
             return
         selector = ["--session", session] + (["--agent", agent] if agent else [])
+        if event == "SessionEnd" and not dry:
+            # The process sweep reaps this session's leftover shells once it is recorded ended.
+            ENDED_SESSIONS.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                if ENDED_SESSIONS.stat().st_size > LOG_CAP:
+                    os.replace(ENDED_SESSIONS, ENDED_SESSIONS.with_name(ENDED_SESSIONS.name + ".1"))
+            except FileNotFoundError:
+                pass
+            reason = payload.get("reason")
+            with open(ENDED_SESSIONS, "a") as ended:
+                ended.write(json.dumps({"session": session, "time": time.time(),
+                                        "reason": reason if isinstance(reason, str) else None}) + "\n")
         if dry:
             sweep(selector, True, False)
             return

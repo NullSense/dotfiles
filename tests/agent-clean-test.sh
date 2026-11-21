@@ -23,6 +23,11 @@ clean.PROGRAMMING = home/'Programming'
 clean.users_of = lambda _: []
 clean.containers_mounting = lambda _: []
 clean.LOG = home/'.local/state/agent-clean/agent-clean.log'
+clean.ENDED_SESSIONS = home/'.local/state/agent-clean/ended-sessions.jsonl'
+clean.PROCESS_LOG = home/'.local/state/agent-clean/processes.log'
+clean.PROCESS_EXCLUDE = home/'.config/agent-clean/process-exclude.conf'
+# Hermetic: sweeps see no host processes unless a test hands them its own.
+host_process_table, clean.process_table = clean.process_table, lambda: {}
 def rejected(path):
     with contextlib.redirect_stderr(io.StringIO()):
         try: clean.allowed_path(str(path))
@@ -592,4 +597,74 @@ assert code == 0 and removals == [['docker', 'rm', '-f', 'a'*64], ['docker', 'ne
 assert not any('volume' in ' '.join(c) for c in removals)
 print('PASS: owner-root sweep removes label-owned container, network and image before the root; running, foreign-labeled, foreign-endpoint and unlisted states keep the root; dry-run removes nothing')
 
+
+# Stale agent processes: only a real polling loop past the (faked) age, a dead session's shell and
+# an orphaned cargo in a deleted worktree are reaped; oracle, non-loop and cleared-session shells stay.
+import shutil, signal
+clean.REAP_GRACE = 2.0
+snap = f'source {home}/.claude/shell-snapshots/snapshot-zsh-test.sh 2>/dev/null || true; echo ready; '
+oracle_dir = home/'Programming/oracle/apps'; oracle_dir.mkdir(parents=True)
+gone_wt = clean.WORKTREES/'gone-wt'; gone_wt.mkdir(parents=True)
+fake_cargo = home/'bin-fake/cargo'; fake_cargo.parent.mkdir(); shutil.copy(shutil.which('sleep'), fake_cargo)
+dead = subprocess.Popen(['true']); dead.wait()
+live_env = {**os.environ, 'CLAUDE_PID': str(os.getpid()), 'CLAUDE_CODE_SESSION_ID': 'sess-live'}
+def spawn(shell, body, cwd=None, **env):
+    proc = subprocess.Popen([shell, '-c', snap + body], cwd=cwd or str(home), env={**live_env, **env},
+                            stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True)
+    assert proc.stdout.readline() == b'ready\n'  # exec'd and running its loop body
+    return proc
+procs = {
+    'loop': spawn('bash', 'until false; do sleep 30; done'),
+    'oracle': spawn('zsh', 'until false; do sleep 30; done', cwd=str(oracle_dir)),
+    'plain': spawn('bash', 'sleep 300; true'),
+    'dead-session': spawn('bash', 'sleep 300; true', CLAUDE_PID=str(dead.pid)),
+    'ended-session': spawn('bash', 'sleep 300; true', CLAUDE_CODE_SESSION_ID='sess-ended'),
+    'cleared-session': spawn('bash', 'sleep 300; true', CLAUDE_CODE_SESSION_ID='sess-cleared'),
+}
+procs['cargo'] = subprocess.Popen([str(fake_cargo), '300'], cwd=str(gone_wt), start_new_session=True)
+gone_wt.rmdir()
+clean.ENDED_SESSIONS.parent.mkdir(parents=True, exist_ok=True)
+clean.ENDED_SESSIONS.write_text(json.dumps({'session': 'sess-ended', 'reason': 'other'}) + '\n'
+                                + json.dumps({'session': 'sess-cleared', 'reason': 'clear'}) + '\n')
+sids = {p.pid for p in procs.values()}
+real_table, real_uptime = host_process_table, clean.uptime
+# Never touch the host: the sweep sees only this test's sessions.
+clean.process_table = lambda: {pid: info for pid, info in real_table().items() if info['sid'] in sids}
+def listed(output):
+    return {name for name, p in procs.items() if f'would reap pid {p.pid} ' in output}
+try:
+    clean.PROCESS_EXCLUDE.parent.mkdir(parents=True)
+    clean.PROCESS_EXCLUDE.write_text('# test\noracle\n')
+    code, output = run_quiet('--dry-run', 'sweep', '--processes')
+    assert code == 0 and listed(output) == {'dead-session', 'ended-session', 'cargo'}, output
+    clean.uptime = lambda: real_uptime() + 3 * 3600  # every test process now looks 3 h old
+    code, output = run_quiet('--dry-run', 'sweep', '--processes')
+    expected = {'loop', 'dead-session', 'ended-session', 'cargo'}
+    assert code == 0 and listed(output) == expected, output
+    assert f'kept    pid {procs["oracle"].pid}: ' in output and 'excluded (oracle)' in output, output
+    assert run_quiet('--dry-run', 'sweep', '--processes', '--loop-age', '4h')[1].count('would reap') == 3
+    clean.PROCESS_EXCLUDE.unlink()  # a missing file still protects oracle by default
+    assert listed(run_quiet('--dry-run', 'sweep', '--processes')[1]) == expected
+    clean.PROCESS_EXCLUDE.write_text('')  # negative control: no exclusions, oracle would be reaped
+    assert listed(run_quiet('--dry-run', 'sweep', '--processes')[1]) == expected | {'oracle'}
+    clean.PROCESS_EXCLUDE.write_text('oracle\n')
+    assert all(p.poll() is None for p in procs.values()), 'dry run signalled a process'
+    code, output = run_quiet('sweep', '--processes')
+    assert code == 0, output
+    for name, p in procs.items():
+        if name in expected:
+            p.wait(timeout=10)
+        else:
+            assert p.poll() is None, (name, output)
+    log = [json.loads(line) for line in clean.PROCESS_LOG.read_text().splitlines()]
+    assert sorted(entry['pid'] for entry in log) == sorted(procs[n].pid for n in expected), log
+    assert all(entry['signal'] == 'SIGTERM' and entry['reason'] and entry['args'] for entry in log), log
+    assert 'polling loop' in next(e['reason'] for e in log if e['pid'] == procs['loop'].pid)
+finally:
+    clean.process_table, clean.uptime = (lambda: {}), real_uptime
+    for p in procs.values():
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+print('PASS: process sweep reaps only aged agent polling loops, ended-session shells and orphaned worktree cargo; oracle (config or default), non-loop, live and cleared sessions kept; dry-run signals nothing; removing the exclusion lists oracle; reaps logged')
 PY

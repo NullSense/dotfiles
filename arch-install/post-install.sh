@@ -213,10 +213,10 @@ else
   echo "  helium-update missing after dotfiles install; skipping Helium install"
 fi
 
-# Maintenance jobs use persistent calendar timers. vLLM is intentionally
+# Maintenance jobs use persistent calendar timers (disk cleanup is event-driven
+# through the agent-clean hook, never a timer). vLLM is intentionally
 # check-only: applying a new multi-gigabyte image and changing model pins stays
 # a deliberate operator action (`vllm-update --apply`).
-systemctl --user enable --now sift-target-maintenance.timer || true
 systemctl --user enable --now vllm-update.timer || true
 
 echo "=== [10.5/11] global git commit-msg hook to strip ALL AI attribution ==="

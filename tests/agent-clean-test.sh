@@ -534,7 +534,7 @@ assert mine.exists()
 spawned = []
 with patch.object(clean.subprocess, 'Popen', side_effect=lambda cmd, **kw: spawned.append(cmd)):
     assert hook({'hook_event_name': 'SubagentStop', 'session_id': 'sess-a', 'agent_id': 'agent-1'}, dry=False)[0] == 0
-assert spawned and spawned[0][-5:] == ['--session', 'sess-a', '--agent', 'agent-1', '--mark-ended'], spawned
+assert spawned and spawned[0][-7:] == ['hook-run', '--session', 'sess-a', '--agent', 'agent-1', '--cwd', ''], spawned
 assert clean.read_marker(mine)['ended'] is None, 'hook walked the roots inline'
 assert 'hook SubagentStop' in clean.LOG.read_text()
 clean.users_of = lambda path: [999] if path == mine else []

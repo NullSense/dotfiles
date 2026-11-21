@@ -107,10 +107,13 @@ Changing a shared service for a comparison requires an agreed maintenance window
   `docker --owner-root` can prove ownership without a bind; `--image <ref>` removes a labeled image.
   Convention: start each task with `root=$(agent-clean claim --project <repo> --task <x>)` (pass
   `--agent <id>` when you know your subagent id), use it as `TMPDIR` and for bind data, and label
-  Docker objects with that exact path. Cleanup is automatic: SessionEnd/SubagentStop hooks and an
-  hourly `agent-clean-sweep.timer` sweep claimed roots whose session ended or whose creator is gone
-  (`agent-clean sweep --owner-root|--session|--stale`, log under `~/.local/state/agent-clean/`).
-  The sweep is a safety net: still remove what you create before reporting done.
+  Docker objects with that exact path. Cleanup is event-driven, never a timer: the
+  SessionEnd/SubagentStop hook (`agent-clean hook`) sweeps that session's roots, then stale roots
+  and stale agent processes, then each project selector in `~/.config/agent-clean/selectors.conf`.
+  A selector decides what is disposable and hands paths to `agent-clean gc`, the one deleter, whose
+  one guard keeps anything in use (cwd/exe/fd/mmap), written within 6 h, unowned (no claim,
+  `agent-clean register` root, registered worktree or tagged cargo target), dirty/locked, or
+  excluded (`oracle`). The sweep is a safety net: still remove what you create before reporting done.
   For a new project's or branch's disposable stack, use `agent-clean [--running] docker
   --owner-root <agent-scratch-dir> <names…>`. Keep its bind data in that owned scratch directory
   and use audit/test/bench/build names; the tool verifies ownership instead of requiring a new

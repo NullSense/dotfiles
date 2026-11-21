@@ -36,8 +36,25 @@ deletes only inside fixed roots, only things no running process is using:
                                     claude/codex/herdr, docker, databases, sift-run-*, foreground
                                     TTY jobs. SIGTERM to the process group, SIGKILL after 5 s; each
                                     reap is logged to ~/.local/state/agent-clean/processes.log
+  agent-clean gc [--min-age 6h] [--stdin] PATH...
+                                    unattended removal of candidates a project selector names (the
+                                    project decides what is disposable; this tool alone deletes).
+                                    Each path goes only when nothing uses it (cwd/root/exe/fd/mmap,
+                                    container bind), nothing below it was written within 6 h, it is
+                                    owned (below a claim or registration, a registered clean unlocked
+                                    worktree, or inside a tagged cargo target of a work tree) and no
+                                    exclusion (process-exclude.conf, default `oracle`) matches it;
+                                    otherwise `kept PATH: reason`. A removed worktree is pruned
+                                    from its repository; its branch stays
+  agent-clean register --project P --kind K DIR
+                                    mark a long-lived project cache root below ~/.cache (seeds,
+                                    bench stack, pre-commit trees): sweeps never take it; `path`
+                                    and `gc` may remove what is below it
   agent-clean hook                  Claude Code SessionEnd/SubagentStop hook (JSON on stdin): starts a
-                                    detached `sweep --session ID [--agent ID] --mark-ended`; never fails
+                                    detached `hook-run`: this session's roots (--mark-ended), then,
+                                    one runner at a time, stale roots, stale processes and every
+                                    ~/.config/agent-clean/selectors.conf command registered for the
+                                    repository of the event's cwd. Event-driven only: no timer
   agent-clean --log ...             append output to ~/.local/state/agent-clean/agent-clean.log
   agent-clean --dry-run ...         show what would be removed
 
@@ -79,6 +96,7 @@ import time
 import fcntl
 import json
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -225,12 +243,20 @@ def worktree_roots():
     return roots
 
 
-def allowed_path(raw):
+def allowed_path(raw, gc=False):
     p = Path(os.path.abspath(os.path.expanduser(raw)))
     # Resolve the parent, never the final component: a symlink is removed as a link and never
     # followed, and `..`/symlinked parents cannot escape the roots.
     real = Path(os.path.realpath(p.parent)) / p.name
     if any(root in real.parents for root in TMP_ROOTS):
+        return real
+    # Strictly below a project cache root made by `agent-clean register` (target seeds, pre-commit
+    # trees): the registration is the ownership proof; the root itself stays.
+    if registered_root_above(real):
+        return real
+    # Unattended gc also takes a whole registered worktree (refusal() adds the dirty, locked,
+    # in-use and recency checks) and anything inside a tagged cargo target of any work tree.
+    if gc and (real.parent in worktree_roots() and worktree_gitdir(real) or cargo_target_above(real)):
         return real
     for worktrees in worktree_roots():
         if worktrees not in real.parents:
@@ -252,25 +278,206 @@ def allowed_path(raw):
          "(agent-tmp, claude-tmp, worktree build output, command __pycache__)")
 
 
+# ---- The one guard ------------------------------------------------------------------------------
+# Every delete (explicit `path`, unattended `gc`, sweeps) asks `refusal()`. In use means a live
+# process has its cwd, root or executable at or under the path, holds an open fd there, or maps a
+# file there (a running test binary whose file was replaced still maps the old inode). An
+# ancestor's open fds do not count: the caller holding a lock under the path (target maintenance
+# holds Cargo's profile locks) is vouching for it. `gc` adds recency, ownership, a dirty or locked
+# worktree, and the never-touch exclusions.
+PROC_ROOT = Path("/proc")
+GC_MIN_AGE = 6 * 3600  # nothing a process wrote within this goes unattended
+REGISTER_ROOT = HOME / ".cache"  # `register` makes a project cache root below this
+CACHEDIR_SIGNATURE = "Signature: 8a477f597d28d172789f06886806bc55"
+_PROC_INDEX = None
+
+
+def ancestors_of_me():
+    me, pid = {os.getpid()}, os.getpid()
+    while pid and pid > 1 and len(me) < 64:
+        pid = proc_ppid(pid)
+        if pid:
+            me.add(pid)
+    return me
+
+
+def build_proc_index(proc_root=None, me=None):
+    """Sorted (path, pid) of everything every live process uses, read once per invocation."""
+    proc_root = PROC_ROOT if proc_root is None else proc_root
+    me = {os.getpid()} if me is None else me
+    entries = set()
+    try:
+        procs = sorted(p for p in proc_root.iterdir() if p.name.isdigit())
+    except OSError:
+        return []
+    for proc in procs:
+        pid = int(proc.name)
+        if pid == os.getpid():
+            continue
+        targets = []
+        for name in ("cwd", "root", "exe"):
+            try:
+                targets.append(os.readlink(proc / name))
+            except OSError:
+                pass
+        if pid not in me:
+            try:
+                for fd in proc.joinpath("fd").iterdir():
+                    try:
+                        targets.append(os.readlink(fd))
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+        try:
+            for line in proc.joinpath("maps").read_text(errors="replace").splitlines():
+                parts = line.split(maxsplit=5)
+                if len(parts) == 6 and parts[5].startswith("/"):
+                    targets.append(parts[5])
+        except OSError:
+            pass
+        for target in targets:
+            if target.startswith("/"):
+                entries.add((target.removesuffix(" (deleted)"), pid))
+    return sorted(entries)
+
+
 def users_of(path):
+    """Pids using `path` or anything below it (see the guard note above)."""
+    import bisect
+    global _PROC_INDEX
+    if _PROC_INDEX is None:
+        _PROC_INDEX = build_proc_index(me=ancestors_of_me())
     prefix = str(path)
     hits = set()
-    for proc in Path("/proc").iterdir():
-        if not proc.name.isdigit() or int(proc.name) == os.getpid():
-            continue
-        try:
-            links = [proc / "cwd", proc / "root"] + list((proc / "fd").iterdir())
-        except OSError:
-            continue
-        for link in links:
+    i = bisect.bisect_left(_PROC_INDEX, (prefix, -1))
+    while i < len(_PROC_INDEX) and _PROC_INDEX[i][0].startswith(prefix):
+        target, pid = _PROC_INDEX[i]
+        if target == prefix or target.startswith(prefix + "/") or prefix == "/":
+            hits.add(pid)
+        i += 1
+    return sorted(hits)
+
+
+def newest_write(path, cutoff):
+    """True when a file at or under `path` was modified at or after `cutoff`. Directory mtimes do
+    not count (removing an entry moves them; a sweep's own pruning must not make a tree look
+    written), except for a tree holding no file at all. Stops at the first recent file."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        return info.st_mtime >= cutoff
+    seen_file = False
+    for dirpath, dirs, files in os.walk(path):
+        for name in files:
+            seen_file = True
             try:
-                target = os.readlink(link)
+                if os.lstat(os.path.join(dirpath, name)).st_mtime >= cutoff:
+                    return True
+            except OSError:
+                pass
+    return not seen_file and info.st_mtime >= cutoff
+
+
+def marker_above(real, include_self=False):
+    """(root, marker) of the nearest valid claim or registration at or above `real` (strictly
+    above unless include_self), searching up to ~/.cache; else None."""
+    probe = real if include_self else real.parent
+    stop = Path(os.path.realpath(REGISTER_ROOT))
+    while stop in probe.parents:
+        marker = read_marker(probe)
+        if marker is not None:
+            return probe, marker
+        probe = probe.parent
+    return None
+
+
+def registered_root_above(real):
+    found = marker_above(real)
+    return found if found and found[1].get("retain") == "gc" else None
+
+
+def worktree_gitdir(real):
+    """The administrative directory of a registered linked worktree rooted at `real`, else None:
+    its `.git` file names a gitdir whose `gitdir` file names this `.git` back."""
+    dot_git = real / ".git"
+    try:
+        if dot_git.is_symlink() or not dot_git.is_file():
+            return None
+        line = dot_git.read_text().strip()
+        if not line.startswith("gitdir: "):
+            return None
+        gitdir = Path(line.removeprefix("gitdir: "))
+        back = Path((gitdir / "gitdir").read_text().strip())
+    except OSError:
+        return None
+    return gitdir if os.path.realpath(back) == str(dot_git) else None
+
+
+def cargo_target_above(real):
+    """The cargo target (a `target` dir carrying Cargo's CACHEDIR.TAG, inside a git work tree under
+    ~/Programming) strictly containing `real`, else None."""
+    for probe in real.parents:
+        if PROGRAMMING not in probe.parents:
+            return None
+        if probe.name == "target":
+            try:
+                tag = (probe / "CACHEDIR.TAG").read_text(errors="replace")
             except OSError:
                 continue
-            if target == prefix or target.startswith(prefix + "/"):
-                hits.add(int(proc.name))
-                break
-    return sorted(hits)
+            if tag.startswith(CACHEDIR_SIGNATURE) and git_toplevel(probe.parent) is not None:
+                return probe
+    return None
+
+
+def gc_scope(real):
+    """Why `gc` may consider `real` at all (its ownership), or None when nothing proves it."""
+    if any(root in real.parents for root in worktree_roots()) and real.parent in worktree_roots():
+        return "worktree" if worktree_gitdir(real) else None
+    found = marker_above(real)
+    if found:
+        return "registered" if found[1].get("retain") == "gc" else "claimed"
+    if cargo_target_above(real):
+        return "cargo-target"
+    return None
+
+
+def refusal(path, gc=False, now=None, min_age=GC_MIN_AGE):
+    """Why `path` must not be removed now, or None. The single guard every delete goes through."""
+    if gc:
+        lowered = str(path).lower()
+        for needle in process_exclusions():
+            if needle in lowered:
+                return f"excluded ({needle})"
+        scope = gc_scope(path)
+        if scope is None:
+            return "unclaimed: no claim, registration, registered worktree or cargo target owns it"
+        if scope == "worktree":
+            gitdir = worktree_gitdir(path)
+            if (gitdir / "locked").exists():
+                return "locked worktree (its agent may still run)"
+            status = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(path), "status",
+                                     "--porcelain", "--untracked-files=normal"],
+                                    capture_output=True, text=True, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+            if status.returncode or status.stdout.strip():
+                return "dirty worktree (uncommitted or untracked files)"
+    pids = users_of(path)
+    if pids:
+        return f"in use by pid(s) {pids}"
+    mounts = containers_mounting(path)
+    if mounts:
+        return f"bind-mounted by running container(s) {mounts}"
+    if gc:
+        cutoff = (time.time() if now is None else now) - min_age
+        recent = newest_write(path, cutoff)
+        gitdir = worktree_gitdir(path) if path.is_dir() else None
+        if gitdir is not None:
+            recent = recent or any(newest_write(gitdir / name, cutoff) for name in ("HEAD", "index", "logs/HEAD"))
+        if recent:
+            return f"written within {min_age // 3600}h"
+    return None
 
 
 def containers_mounting(path):
@@ -317,31 +524,77 @@ def remove_root_owned(path):
         fail(f"could not remove {path}")
 
 
+def remove_one(path, dry):
+    """Delete one already-guarded path; returns its size. A removed linked worktree is pruned from
+    its repository's registry (its branch stays)."""
+    size = size_of(path)
+    gitdir = worktree_gitdir(path) if path.is_dir() and not path.is_symlink() else None
+    if not dry:
+        if path.is_dir() and not path.is_symlink():
+            try:
+                shutil.rmtree(path)
+            except PermissionError:
+                remove_root_owned(path)
+        else:
+            path.unlink()
+        if gitdir is not None:
+            subprocess.run(["git", "--git-dir", str(gitdir.parent.parent), "worktree", "prune"],
+                           capture_output=True)
+    print(f"{'would remove' if dry else 'removed'} {path} ({size / 2**30:.2f} GiB)")
+    return size
+
+
 def clean_paths(raws, dry):
+    """Explicit removal by the owner: any refusal stops the command."""
     freed = 0
     for raw in raws:
         path = allowed_path(raw)
         if not path.exists() and not path.is_symlink():
             print(f"absent  {path}")
             continue
-        pids = users_of(path)
-        if pids:
-            fail(f"refused: {path} is in use by pid(s) {pids}")
-        mounts = containers_mounting(path)
-        if mounts:
-            fail(f"refused: {path} is bind-mounted by running container(s) {mounts}")
-        size = size_of(path)
-        if not dry:
-            if path.is_dir() and not path.is_symlink():
-                try:
-                    shutil.rmtree(path)
-                except PermissionError:
-                    remove_root_owned(path)
-            else:
-                path.unlink()
-        freed += size
-        print(f"{'would remove' if dry else 'removed'} {path} ({size / 2**30:.2f} GiB)")
+        reason = refusal(path)
+        if reason:
+            fail(f"refused: {path} is {reason}")
+        freed += remove_one(path, dry)
     print(f"total {freed / 2**30:.2f} GiB")
+
+
+def gc_paths(argv, dry):
+    """Unattended removal of candidates a project selector names: each one is removed only when the
+    full guard passes, else reported `kept PATH: reason`; never fails on a refusal."""
+    parser = argparse.ArgumentParser(prog="agent-clean gc")
+    parser.add_argument("--min-age", type=duration, default=GC_MIN_AGE,
+                        help="recency guard (default 6h); it can only be raised")
+    parser.add_argument("--stdin", action="store_true", help="read NUL-separated paths from stdin")
+    parser.add_argument("paths", nargs="*")
+    options = parser.parse_args(argv)
+    min_age = max(options.min_age, GC_MIN_AGE)
+    raws = list(options.paths)
+    if options.stdin:
+        raws += [p for p in sys.stdin.read().split("\0") if p.strip("\n")]
+    freed = kept = 0
+    for raw in raws:
+        raw = raw.strip("\n")
+        try:
+            path = allowed_path(raw, gc=True)
+        except SystemExit:
+            print(f"kept    {raw}: outside the allowed roots")
+            kept += 1
+            continue
+        if not path.exists() and not path.is_symlink():
+            print(f"absent  {path}")
+            continue
+        reason = refusal(path, gc=True, min_age=min_age)
+        if reason:
+            print(f"kept    {path}: {reason}")
+            kept += 1
+            continue
+        try:
+            freed += remove_one(path, dry)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"kept    {path}: removal failed: {error}")
+            kept += 1
+    print(f"total {freed / 2**30:.2f} GiB; kept {kept}")
 
 
 def owner_labeled(labels, owner):
@@ -702,7 +955,10 @@ def read_marker(root):
             or not all(marker.get(key) is None or isinstance(marker.get(key), str)
                        for key in ("session_id", "agent_id"))
             or not (marker.get("pid_start") is None or isinstance(marker.get("pid_start"), int))
-            or not (marker.get("ended") is None or isinstance(marker.get("ended"), (int, float)))):
+            or not (marker.get("ended") is None or isinstance(marker.get("ended"), (int, float)))
+            or marker.get("retain") not in (None, "gc")
+            or not all(marker.get(key) is None or isinstance(marker.get(key), str)
+                       for key in ("project", "kind"))):
         return None
     return marker
 
@@ -760,6 +1016,38 @@ def claim(argv):
     write_marker(root, {"schema": 1, "uid": os.getuid(), "pid": pid, "pid_start": proc_start(pid),
                         "comm": proc_comm(pid), "session_id": options.session, "agent_id": options.agent,
                         "created": existing["created"] if existing else time.time(), "ended": None})
+    print(root)
+
+
+def register(argv):
+    """A long-lived project cache root (bench stack, target seeds, pre-commit trees). Unlike a claim
+    it outlives its session: sweeps never take it; only `gc` removes what is below it."""
+    parser = argparse.ArgumentParser(prog="agent-clean register")
+    parser.add_argument("--project", required=True)
+    parser.add_argument("--kind", required=True, help="what the root holds, e.g. target-seeds")
+    parser.add_argument("dir")
+    options = parser.parse_args(argv)
+    root = Path(os.path.realpath(os.path.expanduser(options.dir)))
+    base = Path(os.path.realpath(REGISTER_ROOT))
+    if base not in root.parents or root in [Path(os.path.realpath(r)) for r in TMP_ROOTS]:
+        fail("refused: a registered root must be a directory below ~/.cache (not a scratch root itself)")
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        fail("refused: a registered root must be an owned, non-shared directory")
+    existing = read_marker(root)
+    if (root / MARKER).exists() and existing is None:
+        fail("refused: the root has an invalid marker")
+    if existing and existing.get("retain") != "gc":
+        fail("refused: the root is a session claim; registered roots are separate directories")
+    if existing and (existing.get("project"), existing.get("kind")) == (slug(options.project), slug(options.kind)):
+        print(root)
+        return
+    pid = creator_pid()
+    write_marker(root, {"schema": 1, "uid": os.getuid(), "pid": pid, "pid_start": proc_start(pid),
+                        "comm": proc_comm(pid), "session_id": None, "agent_id": None,
+                        "created": existing["created"] if existing else time.time(), "ended": None,
+                        "retain": "gc", "project": slug(options.project), "kind": slug(options.kind)})
     print(root)
 
 
@@ -1169,6 +1457,8 @@ def reap_processes(dry, loop_age, grace=None):
 
 
 def sweep(argv, dry, running_ok):
+    global _PROC_INDEX
+    _PROC_INDEX = None  # a fresh view of the processes for every sweep
     parser = argparse.ArgumentParser(prog="agent-clean sweep")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--owner-root")
@@ -1193,6 +1483,8 @@ def sweep(argv, dry, running_ok):
         return
     now, swept, kept = time.time(), 0, 0
     for root, marker in claimed_roots():
+        if marker.get("retain") == "gc":
+            continue  # a registered project cache root: only `gc` removes what is below it
         if options.session:
             if marker.get("session_id") != options.session or (
                     options.agent and marker.get("agent_id") != options.agent):
@@ -1252,7 +1544,8 @@ def hook(argv, dry):
         # The walk and Docker calls are slow; SessionEnd has a 1.5 s budget, so detach them.
         log = open_log()
         log.write(f"=== {time.strftime('%Y-%m-%dT%H:%M:%S')} hook {event} {' '.join(selector)}\n")
-        subprocess.Popen([sys.executable, os.path.realpath(__file__), "sweep", *selector, "--mark-ended"],
+        cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else ""
+        subprocess.Popen([sys.executable, os.path.realpath(__file__), "hook-run", *selector, "--cwd", cwd],
                          stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                          start_new_session=True, cwd="/")
     except Exception as error:  # A hook must never break the session.
@@ -1260,6 +1553,77 @@ def hook(argv, dry):
             open_log().write(f"hook error: {error!r}\n")
         except OSError:
             pass
+
+
+SELECTORS = HOME / ".config/agent-clean/selectors.conf"
+HOOK_LOCK = HOME / ".local/state/agent-clean/hook.lock"
+SELECTOR_TIMEOUT = 1800
+
+
+def git_common_dir(directory):
+    out = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(directory), "rev-parse",
+                          "--path-format=absolute", "--git-common-dir"], capture_output=True, text=True)
+    return None if out.returncode or not out.stdout.strip() else os.path.realpath(out.stdout.strip())
+
+
+def selectors_for(cwds):
+    """(repo, command) of every selectors.conf line whose repository is the one holding a cwd.
+    A line is `<repo dir> <command...>`; the command runs in the repo and hands its candidates to
+    `agent-clean gc` (selectors decide what is disposable, agent-clean alone deletes)."""
+    commons = {c for c in (git_common_dir(Path(cwd)) for cwd in cwds if cwd and Path(cwd).is_dir()) if c}
+    try:
+        lines = SELECTORS.read_text().splitlines()
+    except OSError:
+        return []
+    found = []
+    for line in lines:
+        words = shlex.split(line, comments=True)
+        if len(words) < 2:
+            continue
+        repo = Path(os.path.expanduser(words[0]))
+        if repo.is_dir() and git_common_dir(repo) in commons:
+            found.append((repo, words[1:]))
+    return found
+
+
+def hook_run(argv, dry):
+    """The detached half of `hook`: this session's (or subagent's) roots, then, one runner at a
+    time, stale roots, stale processes and the registered project selectors. An event arriving
+    while another runner works leaves its cwd in hook.pending and that runner goes round again."""
+    parser = argparse.ArgumentParser(prog="agent-clean hook-run")
+    parser.add_argument("--session", required=True)
+    parser.add_argument("--agent")
+    parser.add_argument("--cwd", default="")
+    options = parser.parse_args(argv)
+    attempt(sweep, ["--session", options.session, *(["--agent", options.agent] if options.agent else []),
+                    *([] if dry else ["--mark-ended"])], dry, False)
+    HOOK_LOCK.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    pending = HOOK_LOCK.with_name("hook.pending")
+    with open(HOOK_LOCK, "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            with open(pending, "a") as queued:
+                queued.write(options.cwd + "\n")
+            return
+        cwds = {options.cwd}
+        while True:
+            try:
+                cwds |= set(pending.read_text().splitlines())
+                pending.unlink()
+            except OSError:
+                pass
+            attempt(sweep, ["--stale"], dry, False)
+            for repo, command in selectors_for(sorted(cwds)):
+                print(f"=== selector {repo}: {' '.join(command)}", flush=True)
+                try:
+                    subprocess.run(command + (["--dry-run"] if dry else []), cwd=repo, stdin=subprocess.DEVNULL,
+                                   timeout=SELECTOR_TIMEOUT, check=False)
+                except (OSError, subprocess.SubprocessError) as error:
+                    print(f"agent-clean: selector failed: {error}", flush=True)
+            if not pending.exists():
+                return
+            cwds = set()
 
 
 def main(argv):
@@ -1276,6 +1640,15 @@ def main(argv):
         log = open_log()
         log.write(f"=== {time.strftime('%Y-%m-%dT%H:%M:%S')} {' '.join(argv)}\n")
         sys.stdout = sys.stderr = log
+    if args[:1] == ["hook-run"]:
+        hook_run(args[1:], dry)
+        return
+    if args[:1] == ["register"]:
+        register(args[1:])
+        return
+    if args[:1] == ["gc"]:
+        gc_paths(args[1:], dry)
+        return
     if args[:1] == ["claim"]:
         claim(args[1:])
         return

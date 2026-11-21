@@ -27,6 +27,16 @@ repairs links and preserves conflicting files under `~/.local/state/dotfiles-bac
 - Use medium reasoning effort for delegated implementation work. The lead agent orchestrates,
   reviews results, and owns integration; keep expensive validation coordinated across agents.
 
+## Design before building
+- Before implementing a design or architecture change, design it with the Matt Pocock
+  skills that fit. A new module, seam, interface, policy, pipeline, infra component or a
+  refactor all count. The skills: `codebase-design` (deep modules, seams),
+  `design-an-interface` (design it twice), `domain-modeling`, `grill-with-docs` (ADRs),
+  `improve-codebase-architecture`, `prototype`, `to-spec`; `ask-matt` routes between them.
+- Prefer one general policy or mechanism, and existing off-the-shelf tools, over task-specific
+  rules and hand-written code. Present that generic design first, and only fall back to a
+  special case when a stated constraint forces it.
+
 ## Git
 Commit finished, verified work without being asked. For dotfiles, commit from `~/.dotfiles` and
 push deliberately; a push publishes immediately to a public repository. The dotfiles index is

@@ -61,3 +61,17 @@ nt = "nextest run"
 wc = "watch -x check"
 # Find unused dependencies in the workspace.
 unused = "machete"
+
+# C/C++ compiled by build scripts through CMake --------------------------------
+# Native -sys build scripts (xberg-tesseract's Leptonica + Tesseract, ~220 s per cold
+# target) build in OUT_DIR, a new absolute path per target dir, so every target and
+# scratch crate recompiles them. CMake (>= 3.17) reads CMAKE_<LANG>_COMPILER_LAUNCHER
+# from the environment on first configure; ccache with base_dir rewrites absolute paths
+# under $HOME to CWD-relative ones and no-hash-dir drops the CWD from the key, so one
+# cached compile serves every target. Debug info then names the first build's path.
+# Cargo [env] reaches build scripts; an exported value still wins (force = false).
+[env]
+CMAKE_C_COMPILER_LAUNCHER = "ccache"
+CMAKE_CXX_COMPILER_LAUNCHER = "ccache"
+CCACHE_BASEDIR = "/home/nullsense"
+CCACHE_NOHASHDIR = "true"

@@ -227,6 +227,8 @@ class Worktrees(Case):
         (dirty / 'a.txt').write_text('edited')
         (untracked / 'new.txt').write_text('new')
         age(dirty); age(untracked)
+        (clean_wt / 'core.99').write_bytes(b'core')  # an untracked core dump does not make it dirty
+        age(clean_wt)
         git('worktree', 'lock', str(locked), cwd=self.repo)
         self.fake_proc(77, cwd=busy)
         out = self.gc(clean_wt, dirty, untracked, locked, busy)
@@ -255,6 +257,19 @@ class Worktrees(Case):
         (self.repo / 'target/CACHEDIR.TAG').write_text(clean.CACHEDIR_SIGNATURE + '\n')
         age(self.repo / 'target')
         self.assertIn(f'removed {unit}', self.gc(unit))
+
+
+    def test_an_untracked_core_dump_goes_and_a_tracked_one_or_other_untracked_file_stays(self):
+        (self.repo / 'core.42').write_bytes(b'core')
+        (self.repo / 'core.7').write_bytes(b'tracked')
+        git('add', 'core.7', cwd=self.repo)
+        (self.repo / 'notes.txt').write_text('untracked, not a core')
+        for name in ('core.42', 'core.7', 'notes.txt'):
+            os.utime(self.repo / name, (OLD, OLD))
+        out = self.gc(self.repo / 'core.42', self.repo / 'core.7', self.repo / 'notes.txt')
+        self.assertFalse((self.repo / 'core.42').exists(), out)
+        self.assertTrue((self.repo / 'core.7').exists() and (self.repo / 'notes.txt').exists(), out)
+        self.assertIn(f'kept    {self.repo / "notes.txt"}: unclaimed', out)
 
 
 class HookSelectors(Case):

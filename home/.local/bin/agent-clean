@@ -288,6 +288,7 @@ def allowed_path(raw, gc=False):
 PROC_ROOT = Path("/proc")
 GC_MIN_AGE = 6 * 3600  # nothing a process wrote within this goes unattended
 REGISTER_ROOT = HOME / ".cache"  # `register` makes a project cache root below this
+CORE_DUMP = re.compile(r"core(\.\d+)?")
 CACHEDIR_SIGNATURE = "Signature: 8a477f597d28d172789f06886806bc55"
 _PROC_INDEX = None
 
@@ -441,6 +442,10 @@ def gc_scope(real):
         return "registered" if found[1].get("retain") == "gc" else "claimed"
     if cargo_target_above(real):
         return "cargo-target"
+    # A core dump the kernel wrote into a checkout: untracked, owned, a regular file (repo_refusal).
+    if CORE_DUMP.fullmatch(real.name) and PROGRAMMING in real.parents and repo_refusal(real, str(real)) is None \
+            and real.is_file():
+        return "core-dump"
     return None
 
 
@@ -461,7 +466,10 @@ def refusal(path, gc=False, now=None, min_age=GC_MIN_AGE):
             status = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(path), "status",
                                      "--porcelain", "--untracked-files=normal"],
                                     capture_output=True, text=True, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
-            if status.returncode or status.stdout.strip():
+            # An untracked kernel core dump is no work: it goes with the tree.
+            work = [line for line in status.stdout.splitlines()
+                    if not (line.startswith("?? ") and CORE_DUMP.fullmatch(line[3:].rsplit("/", 1)[-1]))]
+            if status.returncode or work:
                 return "dirty worktree (uncommitted or untracked files)"
     pids = users_of(path)
     if pids:

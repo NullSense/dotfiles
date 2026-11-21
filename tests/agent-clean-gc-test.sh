@@ -272,6 +272,89 @@ class Worktrees(Case):
         self.assertIn(f'kept    {self.repo / "notes.txt"}: unclaimed', out)
 
 
+class SubagentStopSweep(Case):
+    """Regression (2026-11-21): a background subagent ended a turn to wait on its own background
+    command; SubagentStop fired, the hook marked its live root ended, and the next stale sweep
+    deleted it while the lane was between commands. Claude Code writes `finished: true` to the
+    subagent's meta.json during such a wait, so neither the event nor that flag proves a stop."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(clean, 'CLAUDE_PROJECTS', self.home / '.claude/projects')
+        p.start()
+        self.addCleanup(p.stop)
+        for name, value in (('docker_lines', lambda _: []), ('creator_alive', lambda _: True)):
+            p = mock.patch.object(clean, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def root(self, name, agent, session='s', written=OLD):
+        root = self.tmp / 'proj' / name
+        root.mkdir(parents=True, mode=0o700)
+        (root / 'work.txt').write_text('lane state')
+        clean.write_marker(root, {'schema': 1, 'uid': os.getuid(), 'pid': 1, 'pid_start': None, 'comm': 'x',
+                                  'session_id': session, 'agent_id': agent, 'created': written, 'ended': None})
+        os.utime(root / 'work.txt', (written, written))
+        return root
+
+    def subagent(self, agent, finished, active=OLD, session='s'):
+        d = clean.CLAUDE_PROJECTS / '-proj' / session / 'subagents'
+        d.mkdir(parents=True, exist_ok=True)
+        meta, transcript = d / f'agent-{agent}.meta.json', d / f'agent-{agent}.jsonl'
+        meta.write_text(json.dumps({'agentType': 'general-purpose', 'finished': True} if finished else {'agentType': 'x'}))
+        transcript.write_text('{}\n')
+        for path in (meta, transcript):
+            os.utime(path, (active, active))
+
+    def stop(self, agent):
+        """The hook's detached half for a SubagentStop, then a later event's stale sweep."""
+        quiet(clean.main, ['hook-run', '--session', 's', '--agent', agent, '--cwd', ''])
+        return quiet(clean.main, ['sweep', '--stale'])[1]
+
+    def test_subagent_stop_sweeps_only_a_really_stopped_owners_settled_root(self):
+        # (case, root owner agent, stopping agent, meta finished, subagent active, root written, survives)
+        table = [
+            ('owner waiting on a background command', 'a1', 'a1', True, FRESH, FRESH, True),
+            ('owner waiting, root idle between commands', 'a1', 'a1', True, FRESH, OLD, True),
+            ('owner resumed and running', 'a1', 'a1', False, OLD, OLD, True),
+            ("sibling's stop, live owner", 'a1', 'a2', False, FRESH, OLD, True),
+            ("sibling's stop, owner record unknown", 'a1', 'a2', None, None, OLD, True),
+            ('session root on a subagent stop', None, 'a2', None, None, OLD, True),
+            ('owner stopped, root written recently', 'a1', 'a1', True, OLD, FRESH, True),
+            ('owner of unknown record stops', 'a1', 'a1', None, None, OLD, True),
+            ('owner really stopped, root settled', 'a1', 'a1', True, OLD, OLD, False),
+        ]
+        for case, owner, stopping, finished, active, written, survives in table:
+            with self.subTest(case):
+                shutil.rmtree(self.home / '.claude', ignore_errors=True)
+                shutil.rmtree(self.tmp / 'proj', ignore_errors=True)
+                root = self.root('lane', owner, written=written)
+                if finished is not None and owner:
+                    self.subagent(owner, finished, active)
+                if stopping != owner:
+                    self.subagent(stopping, True, OLD)
+                out = self.stop(stopping)
+                self.assertEqual(root.exists(), survives, out)
+                if survives:
+                    self.assertIsNone(clean.read_marker(root)['ended'], 'a subagent stop marked a root ended')
+
+    def test_negative_control_the_unguarded_sweep_deletes_the_waiting_lane(self):
+        # Without the stop evidence and the recency guard the incident's sequence removes the
+        # live root: the table above observes a real deletion path, not a sweep that never runs.
+        root = self.root('lane', 'a1', written=OLD)
+        self.subagent('a1', True, FRESH)
+        with mock.patch.object(clean, 'subagent_running', lambda *a, **k: None), \
+                mock.patch.object(clean, 'GC_MIN_AGE', 0):
+            out = self.stop('a1')
+        self.assertFalse(root.exists(), out)
+
+    def test_session_end_takes_a_settled_session_root_and_keeps_a_recent_one(self):
+        settled, recent = self.root('settled', None), self.root('recent', None, written=FRESH)
+        quiet(clean.main, ['hook-run', '--session', 's', '--cwd', ''])
+        self.assertFalse(settled.exists())
+        self.assertTrue(recent.exists() and clean.read_marker(recent)['ended'])
+
+
 class HookSelectors(Case):
     def test_a_selector_runs_only_for_its_repository(self):
         repo = self.home / 'Programming/sift'

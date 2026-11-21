@@ -22,10 +22,17 @@ deletes only inside fixed roots, only things no running process is using:
   agent-clean sweep --owner-root DIR  remove the root's label-owned stopped containers, networks and
                                     images, then the root itself if nothing uses it
   agent-clean sweep --session ID [--agent ID]
-                                    sweep every claimed root of that session (or subagent)
+                                    sweep every claimed root of that session, or with --agent only
+                                    the roots claimed with that subagent id (never a session root)
   agent-clean sweep --stale [--older-than 24h]
-                                    sweep claimed roots marked ended, or whose creator process is gone
-                                    and that are older than the threshold
+                                    sweep claimed roots marked ended, claimed by a subagent that has
+                                    really stopped, or whose creator process is gone and that are
+                                    older than the threshold
+                                    Every unattended sweep keeps a root that is in use or was written
+                                    within 6 h, and a subagent's root while its meta.json is not
+                                    `finished` or it or its transcript was written within 6 h
+                                    (SubagentStop also fires while a subagent waits on a background
+                                    command); a subagent of unknown record is never swept by its stop
   agent-clean sweep --processes [--loop-age 2h]
                                     reap stale agent process trees (also run by --stale): an agent's
                                     own `sh|bash|zsh -c` running a polling loop (until/while + sleep,
@@ -51,7 +58,8 @@ deletes only inside fixed roots, only things no running process is using:
                                     bench stack, pre-commit trees): sweeps never take it; `path`
                                     and `gc` may remove what is below it
   agent-clean hook                  Claude Code SessionEnd/SubagentStop hook (JSON on stdin): starts a
-                                    detached `hook-run`: this session's roots (--mark-ended), then,
+                                    detached `hook-run`: on SessionEnd this session's roots
+                                    (--mark-ended), on SubagentStop that subagent's own roots, then,
                                     one runner at a time, stale roots, stale processes and every
                                     ~/.config/agent-clean/selectors.conf command registered for the
                                     repository of the event's cwd. Event-driven only: no timer
@@ -363,7 +371,8 @@ def users_of(path):
 def newest_write(path, cutoff):
     """True when a file at or under `path` was modified at or after `cutoff`. Directory mtimes do
     not count (removing an entry moves them; a sweep's own pruning must not make a tree look
-    written), except for a tree holding no file at all. Stops at the first recent file."""
+    written), except for a tree holding no file at all. A claim's owner marker is bookkeeping (a
+    sweep rewrites it), not work, so it never counts. Stops at the first recent file."""
     try:
         info = path.lstat()
     except OSError:
@@ -373,6 +382,8 @@ def newest_write(path, cutoff):
     seen_file = False
     for dirpath, dirs, files in os.walk(path):
         for name in files:
+            if name == MARKER or name.startswith(f".{MARKER}."):
+                continue
             seen_file = True
             try:
                 if os.lstat(os.path.join(dirpath, name)).st_mtime >= cutoff:
@@ -449,8 +460,11 @@ def gc_scope(real):
     return None
 
 
-def refusal(path, gc=False, now=None, min_age=GC_MIN_AGE):
-    """Why `path` must not be removed now, or None. The single guard every delete goes through."""
+def refusal(path, gc=False, now=None, min_age=GC_MIN_AGE, settle=False):
+    """Why `path` must not be removed now, or None. The single guard every delete goes through.
+    `gc` and `settle` (an unattended sweep of a claimed root) also keep anything written within
+    `min_age`: an agent between two commands holds no fd or cwd in its root, so in-use alone
+    cannot prove it finished."""
     if gc:
         lowered = str(path).lower()
         for needle in process_exclusions():
@@ -477,7 +491,7 @@ def refusal(path, gc=False, now=None, min_age=GC_MIN_AGE):
     mounts = containers_mounting(path)
     if mounts:
         return f"bind-mounted by running container(s) {mounts}"
-    if gc:
+    if gc or settle:
         cutoff = (time.time() if now is None else now) - min_age
         recent = newest_write(path, cutoff)
         gitdir = worktree_gitdir(path) if path.is_dir() else None
@@ -552,15 +566,15 @@ def remove_one(path, dry):
     return size
 
 
-def clean_paths(raws, dry):
-    """Explicit removal by the owner: any refusal stops the command."""
+def clean_paths(raws, dry, settle=False):
+    """Explicit removal by the owner: any refusal stops the command. A sweep passes `settle`."""
     freed = 0
     for raw in raws:
         path = allowed_path(raw)
         if not path.exists() and not path.is_symlink():
             print(f"absent  {path}")
             continue
-        reason = refusal(path)
+        reason = refusal(path, settle=settle)
         if reason:
             fail(f"refused: {path} is {reason}")
         freed += remove_one(path, dry)
@@ -1082,8 +1096,15 @@ def attempt(action, *arguments):
         return False
 
 
-def sweep_root(owner, dry, running_ok):
-    """Remove one owner root's label-owned Docker objects, then the root. True when fully removed."""
+def sweep_root(owner, dry, running_ok, settle=False):
+    """Remove one owner root's label-owned Docker objects, then the root. True when fully removed.
+    `settle` (every unattended sweep) first asks the guard with its recency rule, so a root written
+    within 6 h keeps its Docker objects too."""
+    if settle:
+        reason = refusal(owner, settle=True)
+        if reason:
+            print(f"kept    {owner}: {reason}", file=sys.stderr)
+            return False
     label = f"label={OWNER_LABEL}={owner}"
     containers = docker_lines(["ps", "-a", "--filter", label, "--format", "{{.Names}}"])
     networks = docker_lines(["network", "ls", "--filter", label, "--format", "{{.Name}}"])
@@ -1110,7 +1131,38 @@ def sweep_root(owner, dry, running_ok):
     if not clean:
         print(f"kept    {owner}: some owned Docker objects remain", file=sys.stderr)
         return False
-    return attempt(clean_paths, [str(owner)], dry)
+    return attempt(clean_paths, [str(owner)], dry, settle)
+
+
+CLAUDE_PROJECTS = HOME / ".claude/projects"
+
+
+def subagent_running(session, agent, now=None):
+    """Why subagent `agent` of `session` may still run, or None once it has really stopped.
+    SubagentStop is no proof: it also fires when a background subagent ends a turn to wait for its
+    own background command, and Claude Code then writes `finished: true` to the subagent's
+    meta.json until the notification resumes it (observed 2026-11-21). So stopped means the meta
+    says finished AND neither it nor the subagent's transcript was written within 6 h. No meta
+    file means the owner is unknown, which is never proof either."""
+    metas = sorted(CLAUDE_PROJECTS.glob(f"*/{glob_escape(session)}/subagents/**/agent-{glob_escape(agent)}.meta.json"))
+    if not metas:
+        return "its subagent record is not found (owner unknown)"
+    cutoff = (time.time() if now is None else now) - GC_MIN_AGE
+    for meta in metas:
+        try:
+            finished = json.loads(meta.read_text()).get("finished") is True
+            written = max(p.stat().st_mtime for p in (meta, meta.with_name(f"agent-{agent}.jsonl")) if p.exists())
+        except (OSError, ValueError, AttributeError):
+            return "its subagent record is unreadable"
+        if not finished:
+            return "its subagent is running"
+        if written >= cutoff:
+            return f"its subagent was active within {GC_MIN_AGE // 3600}h"
+    return None
+
+
+def glob_escape(text):
+    return re.sub(r"([*?\[])", r"[\1]", text)
 
 
 def claimed_roots():
@@ -1482,6 +1534,12 @@ def sweep(argv, dry, running_ok):
                         help="with --session: record the roots as ended first, so the stale sweep "
                         "retries any that are still in use")
     options = parser.parse_args(argv)
+    if options.agent and not options.session:
+        parser.error("--agent needs --session")
+    if options.agent and options.mark_ended:
+        # A SubagentStop is not proof the subagent stopped (see subagent_running), and an ended
+        # mark makes every later stale sweep retry the root the moment it looks idle.
+        parser.error("--mark-ended is for a session's end, never a subagent's stop")
     if options.owner_root:
         if not sweep_root(allowed_path(options.owner_root), dry, running_ok):
             sys.exit(1)
@@ -1493,17 +1551,32 @@ def sweep(argv, dry, running_ok):
     for root, marker in claimed_roots():
         if marker.get("retain") == "gc":
             continue  # a registered project cache root: only `gc` removes what is below it
-        if options.session:
-            if marker.get("session_id") != options.session or (
-                    options.agent and marker.get("agent_id") != options.agent):
+        agent = marker.get("agent_id")
+        if options.agent:
+            # A subagent's stop takes only that subagent's own roots: a session root (no agent id)
+            # waits for SessionEnd, a sibling's root for the sibling.
+            if marker.get("session_id") != options.session or agent != options.agent:
+                continue
+        elif options.session:
+            if marker.get("session_id") != options.session:
                 continue
             if options.mark_ended and not dry and marker.get("ended") is None:
                 marker["ended"] = time.time()
                 write_marker(root, marker)
-        elif marker.get("ended") is None and (creator_alive(marker)
-                                              or now - marker["created"] < options.older_than):
+        elif marker.get("ended") is None and not (agent and marker.get("session_id")
+                                                  and subagent_running(marker["session_id"], agent, now) is None) \
+                and (creator_alive(marker) or now - marker["created"] < options.older_than):
             continue
-        if sweep_root(root, dry, running_ok):
+        if agent:
+            busy = (subagent_running(marker["session_id"], agent, now) if marker.get("session_id")
+                    else "its session is unknown")
+            # An unknown owner never authorises a subagent sweep; a stale or ended root whose
+            # record is gone (pruned transcripts) still settles through the 6 h recency guard.
+            if busy and (options.agent or "not found" not in busy):
+                print(f"kept    {root}: {busy}", file=sys.stderr)
+                kept += 1
+                continue
+        if sweep_root(root, dry, running_ok, settle=True):
             swept += 1
         else:
             kept += 1
@@ -1603,8 +1676,9 @@ def hook_run(argv, dry):
     parser.add_argument("--agent")
     parser.add_argument("--cwd", default="")
     options = parser.parse_args(argv)
-    attempt(sweep, ["--session", options.session, *(["--agent", options.agent] if options.agent else []),
-                    *([] if dry else ["--mark-ended"])], dry, False)
+    attempt(sweep, ["--session", options.session,
+                    *(["--agent", options.agent] if options.agent else ([] if dry else ["--mark-ended"]))],
+            dry, False)
     HOOK_LOCK.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     pending = HOOK_LOCK.with_name("hook.pending")
     with open(HOOK_LOCK, "a") as lock:

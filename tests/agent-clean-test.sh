@@ -494,7 +494,16 @@ def mkroot(name, **fields):
               'session_id': 'sess-a', 'agent_id': None, 'created': time.time() - 2*86400, 'ended': None}
     marker.update(fields)
     clean.write_marker(root, marker)
+    old = time.time() - 7*3600  # past the sweep's 6 h recency guard
+    os.utime(root/'data.txt', (old, old))
     return root
+clean.CLAUDE_PROJECTS = home/'.claude/projects'
+def subagent(agent, finished=True, session='sess-a', age=7*3600):
+    d = clean.CLAUDE_PROJECTS/'proj'/session/'subagents'
+    d.mkdir(parents=True, exist_ok=True)
+    when = time.time() - age
+    for path, body in ((d/f'agent-{agent}.meta.json', json.dumps({'finished': finished})), (d/f'agent-{agent}.jsonl', '{}')):
+        path.write_text(body); os.utime(path, (when, when))
 real_docker_lines = clean.docker_lines
 clean.docker_lines = lambda args: []
 stale = mkroot('stale')
@@ -502,6 +511,7 @@ fresh = mkroot('fresh', created=time.time())
 live = mkroot('live', pid=os.getpid(), pid_start=clean.proc_start(os.getpid()))
 reused = mkroot('reused', pid=os.getpid(), pid_start=1)
 ended = mkroot('ended', pid=os.getpid(), pid_start=clean.proc_start(os.getpid()), created=time.time(), ended=time.time())
+recent = mkroot('recent', ended=time.time()); (recent/'data.txt').write_text('written now')
 foreign = mkroot('foreign'); (foreign/clean.MARKER).write_text(json.dumps({**json.loads((foreign/clean.MARKER).read_text()), 'uid': os.getuid()+1}))
 unmarked = clean.TMP_ROOTS[0]/'proj'/'unmarked'; unmarked.mkdir()
 shared = mkroot('shared'); shared.chmod(0o777)
@@ -510,9 +520,10 @@ clean.users_of = lambda path: [999] if path == busy else []
 assert run_quiet('--dry-run', 'sweep', '--stale')[0] == 0
 assert all(r.exists() for r in [stale, reused, ended, busy])
 code, output = run_quiet('sweep', '--stale', '--older-than', '24h')
-assert code == 0 and '3 root(s) removed, 1 kept' in output, output
+assert code == 0 and '3 root(s) removed, 2 kept' in output, output
 assert not stale.exists() and not reused.exists() and not ended.exists(), 'stale/reused/ended roots kept'
-assert all(r.exists() for r in [fresh, live, foreign, unmarked, shared, busy, claimed]), 'swept a live, foreign, unmarked, shared or in-use root'
+assert all(r.exists() for r in [fresh, live, foreign, unmarked, shared, busy, claimed, recent]), 'swept a live, foreign, unmarked, shared, in-use or recently written root'
+(recent/'data.txt').unlink()
 assert run_quiet('sweep', '--stale', '--older-than', 'soon')[0] == 2
 shared.chmod(0o700)
 clean.users_of = lambda _: []
@@ -520,6 +531,7 @@ clean.users_of = lambda _: []
 mine = mkroot('mine-agent', agent_id='agent-1', created=time.time(), pid=os.getpid(), pid_start=clean.proc_start(os.getpid()))
 theirs = mkroot('their-agent', agent_id='agent-2', created=time.time(), pid=os.getpid(), pid_start=clean.proc_start(os.getpid()))
 other_session = mkroot('other-session', session_id='sess-b', created=time.time())
+subagent('agent-1')
 # The hook: Stop and agent-less SubagentStop do nothing; dry-run SubagentStop previews only its root.
 def hook(payload, dry=True, raw=None):
     args = (['--dry-run'] if dry else []) + ['hook']
@@ -537,14 +549,19 @@ with patch.object(clean.subprocess, 'Popen', side_effect=lambda cmd, **kw: spawn
 assert spawned and spawned[0][-7:] == ['hook-run', '--session', 'sess-a', '--agent', 'agent-1', '--cwd', ''], spawned
 assert clean.read_marker(mine)['ended'] is None, 'hook walked the roots inline'
 assert 'hook SubagentStop' in clean.LOG.read_text()
+assert run_quiet('sweep', '--session', 'sess-a', '--agent', 'agent-1', '--mark-ended')[0] == 2, 'a subagent stop marked roots ended'
 clean.users_of = lambda path: [999] if path == mine else []
-code, output = run_quiet('sweep', '--session', 'sess-a', '--agent', 'agent-1', '--mark-ended')
-assert mine.exists() and clean.read_marker(mine)['ended'] and clean.read_marker(theirs)['ended'] is None, output
+code, output = run_quiet('sweep', '--session', 'sess-a', '--agent', 'agent-1')
+assert mine.exists() and clean.read_marker(mine)['ended'] is None and clean.read_marker(theirs)['ended'] is None, output
 clean.users_of = lambda _: []
-code, output = run_quiet('sweep', '--stale')  # The ended, no-longer-busy root is retried.
+code, output = run_quiet('sweep', '--stale')  # A subagent that really stopped 7 h ago: its root goes.
 assert not mine.exists() and theirs.exists() and other_session.exists() and fresh.exists(), output
-code, output = run_quiet('sweep', '--session', 'sess-a')
-assert not theirs.exists() and not claimed.exists() and other_session.exists() and live.exists() is False
+subagent('agent-2')
+code, output = run_quiet('sweep', '--session', 'sess-a', '--mark-ended')  # what SessionEnd's hook-run does
+assert not theirs.exists() and claimed.exists() and other_session.exists() and live.exists() is False, 'a fresh claim went at once'
+old = time.time() - 7*3600; os.utime(claimed, (old, old))
+code, output = run_quiet('sweep', '--stale')  # SessionEnd marked it ended; once settled the stale sweep takes it.
+assert not claimed.exists() and other_session.exists(), output
 clean.LOG.write_bytes(b'x' * (clean.LOG_CAP + 1)); clean.open_log().close()
 assert clean.LOG.with_name(clean.LOG.name+'.1').exists() and clean.LOG.stat().st_size == 0
 print('PASS: claim, stale sweep (dead/reused creator, ended) keeps live, fresh, foreign, unmarked, shared and in-use roots; session/agent sweeps scoped; hook dry-run, no-op events, bad input, ended marking, detached spawn and log rotation')

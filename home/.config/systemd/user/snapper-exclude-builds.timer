@@ -1,11 +1,11 @@
 [Unit]
-Description=Weekly: move new build trees, caches and model dirs into their own subvolumes
+Description=Daily: move new build trees, caches and model dirs into their own subvolumes
 
 # Snapper keeps only 1 hourly snapshot, so an unconverted build tree is pinned for at
 # most an hour; long-lived containers (Games, worktree dirs, stores) are already
-# subvolumes and cover all their future children statically. Weekly catches new projects.
+# subvolumes and cover all their future children statically. Daily catches new projects.
 [Timer]
-OnCalendar=weekly
+OnCalendar=daily
 RandomizedDelaySec=1h
 Persistent=true
 

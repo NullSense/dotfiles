@@ -1,0 +1,27 @@
+--- a/transformers/models/gemma4/modeling_gemma4.py
++++ b/transformers/models/gemma4/modeling_gemma4.py
+@@ -242,8 +242,11 @@
+         max_timescale = 10000.0
+         num_timescales = self.hidden_size // 2
+         log_timescale_increment = math.log(max_timescale / min_timescale) / max(num_timescales - 1, 1)
+-        inv_timescales = min_timescale * torch.exp(torch.arange(num_timescales) * -log_timescale_increment)
+-        self.inv_timescales = nn.Buffer(inv_timescales.unsqueeze(0).unsqueeze(0), persistent=False)
++        inv_timescales = min_timescale * torch.exp(
++            torch.arange(num_timescales, dtype=torch.float32, device="cpu") * -log_timescale_increment
++        )
++        self.inv_timescales = nn.Buffer(torch.empty(1, 1, num_timescales), persistent=False)
++        self.inv_timescales.copy_(inv_timescales.unsqueeze(0).unsqueeze(0))
+ 
+     @torch.no_grad()
+     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+@@ -1475,7 +1478,9 @@
+             max_timescale = 10000.0
+             num_timescales = module.hidden_size // 2
+             log_timescale_increment = math.log(max_timescale / min_timescale) / max(num_timescales - 1, 1)
+-            inv_timescales = min_timescale * torch.exp(torch.arange(num_timescales) * -log_timescale_increment)
++            inv_timescales = min_timescale * torch.exp(
++                torch.arange(num_timescales, dtype=torch.float32, device="cpu") * -log_timescale_increment
++            )
+             init.copy_(module.inv_timescales, inv_timescales.unsqueeze(0).unsqueeze(0))
+         elif isinstance(module, Gemma4AudioAttention):
+             init.constant_(module.softcap, module.attention_logits_soft_cap)

@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# GitHub Actions batch waiter. Only terminal outcomes reach the caller.
+set -euo pipefail
+usage() {
+  echo 'usage: ci-wait [RUN_ID | https://github.com/OWNER/REPO/actions/runs/ID ...]'
+  echo 'Defaults to runs already registered for HEAD. Checks once a minute; prints one verdict per run.'
+  echo 'Exit 0: all succeeded. Exit 1: other terminal conclusion. Exit 2: lookup or watch error.'
+}
+case "${1:-}" in -h|--help) usage; exit 0;; esac
+
+repo=
+local_repo() {
+  if [[ -z $repo ]]; then
+    repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner) || return 2
+  fi
+}
+if (( $# == 0 )); then
+  local_repo || exit 2
+  head=$(git rev-parse --verify HEAD) || exit 2
+  runs=$(gh api --paginate "repos/$repo/actions/runs?head_sha=$head&per_page=100" \
+    --jq '.workflow_runs[].id') || exit 2
+  if [[ -z $runs ]]; then echo "No runs registered for $repo at $head" >&2; exit 2; fi
+  mapfile -t ids <<< "$runs"
+  set -- "${ids[@]}"
+fi
+
+umask 077
+lock_dir="${XDG_RUNTIME_DIR:?ci-wait requires a user runtime directory}/ci-wait"
+mkdir -p -- "$lock_dir"
+run_url='^https://github\.com/([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)/actions/runs/([0-9]+)/?$'
+declare -A seen=()
+targets=()
+for target do
+  if [[ $target =~ $run_url ]]; then
+    path="${BASH_REMATCH[1]}/actions/runs/${BASH_REMATCH[2]}"
+  elif [[ $target =~ ^[0-9]+$ ]]; then
+    local_repo || exit 2
+    path="$repo/actions/runs/$target"
+  else
+    usage >&2
+    exit 2
+  fi
+  if [[ -z ${seen[$path]:-} ]]; then targets+=("$path"); seen[$path]=1; fi
+done
+
+watch_run() (
+  path=$1
+  exec 9>"$lock_dir/${path//\//_}.lock"
+  flock -x 9 || exit 2
+  attempt=
+  while :; do
+    row=$(gh api "repos/$path" --jq \
+      '[.status, (.conclusion // "-"), .run_attempt, .head_sha, .name] | @tsv') || exit 2
+    IFS=$'\t' read -r status conclusion current sha workflow <<< "$row"
+    if [[ -z $current || -z $sha || -z $status ]]; then echo "Invalid run response: $path" >&2; exit 2; fi
+    if [[ -n $attempt && $attempt != "$current" ]]; then
+      echo "REPLACED https://github.com/$path attempt $attempt -> $current" >&2
+      exit 2
+    fi
+    attempt=$current
+    if [[ $status == completed ]]; then
+      printf '%s %s %.12s https://github.com/%s/attempts/%s\n' "$conclusion" "$workflow" "$sha" "$path" "$attempt"
+      [[ $conclusion == success ]]
+      exit
+    fi
+    sleep 60
+  done
+)
+
+# Remote jobs already run concurrently. Observe one at a time so the batch
+# spends no status requests on siblings while the first run is outstanding.
+result=0
+for path in "${targets[@]}"; do
+  if watch_run "$path"; then continue; else code=$?; fi
+  if (( code > result )); then result=$code; fi
+done
+exit "$result"

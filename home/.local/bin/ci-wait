@@ -2,8 +2,8 @@
 # GitHub Actions batch waiter. Only terminal outcomes reach the caller.
 set -euo pipefail
 usage() {
-  echo 'usage: ci-wait [RUN_ID | https://github.com/OWNER/REPO/actions/runs/ID ...]'
-  echo 'Defaults to runs already registered for HEAD. Checks once a minute; prints one verdict per run.'
+  echo 'usage: ci-wait [RUN_ID | RUN_URL | ATTEMPT_URL ...]'
+  echo 'Defaults to runs already registered for HEAD. Silent while waiting. Queued runs back off from 1 to 5 minutes.'
   echo 'Exit 0: all succeeded. Exit 1: other terminal conclusion. Exit 2: lookup or watch error.'
 }
 case "${1:-}" in -h|--help) usage; exit 0;; esac
@@ -27,12 +27,12 @@ fi
 umask 077
 lock_dir="${XDG_RUNTIME_DIR:?ci-wait requires a user runtime directory}/ci-wait"
 mkdir -p -- "$lock_dir"
-run_url='^https://github\.com/([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)/actions/runs/([0-9]+)/?$'
+run_url='^https://github\.com/([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)/actions/runs/([0-9]+)(/attempts/([1-9][0-9]*))?/?$'
 declare -A seen=()
 targets=()
 for target do
   if [[ $target =~ $run_url ]]; then
-    path="${BASH_REMATCH[1]}/actions/runs/${BASH_REMATCH[2]}"
+    path="${BASH_REMATCH[1]}/actions/runs/${BASH_REMATCH[2]}${BASH_REMATCH[3]:-}"
   elif [[ $target =~ ^[0-9]+$ ]]; then
     local_repo || exit 2
     path="$repo/actions/runs/$target"
@@ -45,9 +45,11 @@ done
 
 watch_run() (
   path=$1
-  exec 9>"$lock_dir/${path//\//_}.lock"
+  run=${path%/attempts/*}
+  exec 9>"$lock_dir/${run//\//_}.lock"
   flock -x 9 || exit 2
   attempt=
+  delay=60
   while :; do
     row=$(gh api "repos/$path" --jq \
       '[.status, (.conclusion // "-"), .run_attempt, .head_sha, .name] | @tsv') || exit 2
@@ -59,11 +61,21 @@ watch_run() (
     fi
     attempt=$current
     if [[ $status == completed ]]; then
-      printf '%s %s %.12s https://github.com/%s/attempts/%s\n' "$conclusion" "$workflow" "$sha" "$path" "$attempt"
+      printf '%s %s %s https://github.com/%s/attempts/%s\n' "$conclusion" "$workflow" "$sha" "$run" "$attempt"
       [[ $conclusion == success ]]
       exit
     fi
-    sleep 60
+    case $status in
+      queued|waiting|pending|requested)
+        sleep "$delay" || exit 2
+        delay=$((delay * 2))
+        if (( delay > 300 )); then delay=300; fi
+        ;;
+      *)
+        delay=60
+        sleep "$delay" || exit 2
+        ;;
+    esac
   done
 )
 

@@ -27,6 +27,11 @@ repairs links and preserves conflicting files under `~/.local/state/dotfiles-bac
 - Use medium reasoning effort for delegated implementation work. The lead agent orchestrates,
   reviews results, and owns integration; keep expensive validation coordinated across agents.
 
+For GitHub Actions, one owner runs `ci-wait` in a completion-aware background task.
+It watches runs registered for HEAD, or accepts a batch of run URLs. Report terminal
+results and blockers. Hand off the exact head, run URL/attempt, reviewer command and
+receipt so the next agent can resume. For a quota hold, record the reset time.
+
 ## Design before building
 - Before implementing a design or architecture change, design it with the Matt Pocock
   skills that fit. A new module, seam, interface, policy, pipeline, infra component or a

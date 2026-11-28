@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # harpe — the single entry point for the Harpe media/art downloader.
-# All logic lives in the Python project at ~/Programming/harpe; this is a thin shim.
+# All logic lives in the TypeScript CLI at ~/Programming/harpe-site/packages/cli
+# (the Python ~/Programming/harpe project was retired); this is a thin shim.
 #
 # Back-compat names are SYMLINKS to this file and dispatch on the invoked name:
 #   harpe, grab         → straight passthrough (grab is the legacy name)
@@ -24,4 +25,7 @@ case "${0##*/}" in
     set -- -s "$@"
     ;;
 esac
-exec uv run --quiet --project "$HOME/Programming/harpe" harpe "$@"
+# The deep museum indexes (Met, NGA, AIC, …) only activate with the HF dump dataset set.
+: "${HARPE_DUMP_DATASET:=NullSense/harpe-art}"
+export HARPE_DUMP_DATASET
+exec node "$HOME/Programming/harpe-site/packages/cli/dist/cli.js" "$@"

@@ -10,4 +10,11 @@ models:
     cmdStop: docker stop -t 5 vllm-nemotron35-eval
     proxy: http://127.0.0.1:${PORT}
     useModelName: nvidia/Nemotron-3.5-Embed-1B-NVFP4@198164478bd2c4f2d3311d64eb563bc8564e0e6d
+    # Staging bulk indexing keeps this resident and must never see llama-swap's own 429 (its
+    # internal default admits 10 parallel requests). Measured 2026-11-29 against this vLLM
+    # (MAX_NUM_SEQS 8, 4 inputs of ~400 tokens per request): 99/317/512/469/512 inputs/s at
+    # 1/2/4/8/16 concurrent requests, knee at 4; c=16 drew 45,926 llama-swap 429s. 32 keeps the
+    # router out of the way and lets vLLM queue, so the client's adaptive gate sees latency.
+    concurrencyLimit: 32
+    ttl: 0
     name: Nemotron 3.5 Embed 1B NVFP4

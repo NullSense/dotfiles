@@ -45,8 +45,10 @@ build() {
   fi
 }
 
-# Ignore dot/underscore paths (hidden files, _upscaled) and in-flight downloads.
-exclude='/[._][^/]*$|/_[^/]*/|\.(part|tmp|crdownload|ytdl|aria2)$'
+# Ignore hidden files, archived/old copies (_superseded, _upscaled) and
+# in-flight downloads. _enhanced/ IS watched: an upscaled copy replaces the
+# original's pixels in the library (see wallpaper-crop ENHANCED).
+exclude='/\.[^/]*$|/_(superseded|upscaled)(/|$)|\.(part|tmp|crdownload|ytdl|aria2)$'
 
 # The leading "startup" line is a synthetic event: it makes the first round a
 # catch-up build for anything that arrived while the watcher wasn't running

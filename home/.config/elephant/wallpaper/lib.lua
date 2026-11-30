@@ -348,7 +348,9 @@ function M.painting_entry(r, current, favs, fit_menu)
   if r.plan.closer then
     table.insert(meta, "keeps " .. M.pct(r.plan.smart.kept))
   end
-  if r.plan.smart and (r.plan.smart.box[3] - r.plan.smart.box[1]) < 2560 then
+  if r.pixels and r.pixels ~= "" then
+    table.insert(meta, "enhanced") -- built from an AI-upscaled/cleaned copy; original kept
+  elseif r.plan.smart and (r.plan.smart.box[3] - r.plan.smart.box[1]) < 2560 then
     table.insert(meta, "low-res")
   end
   -- Square-ish works (Malevich, af Klint, Hammershøi interiors) lose too much to

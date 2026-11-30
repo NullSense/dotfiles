@@ -87,6 +87,20 @@ HOME = Path.home()
 DEFAULT_OUT = HOME / "Pictures/wallpapers"
 DEFAULT_SOURCES = [DEFAULT_OUT / "originals"]
 GENERATED = ("crops", ".thumbs", ".variants")
+# Upscaled/cleaned copies of an original (never replacing it): same relative
+# path and stem under originals/_enhanced/, as PNG, with a .png.json record of
+# the method. When present, crops and previews are built from it; the
+# painting's identity and metadata stay the original's.
+ENHANCED = "_enhanced"
+
+
+def enhanced_for(original: Path, originals_root: Path) -> Path | None:
+    try:
+        rel = original.relative_to(originals_root)
+    except ValueError:
+        return None
+    candidate = originals_root / ENHANCED / rel.with_suffix(".png")
+    return candidate if candidate.is_file() else None
 ASPECT = 16 / 9
 ANALYSIS_LONG_EDGE = 1024
 # Visual angle the crop window is analysed at. MSDB rescales the image to fixed
@@ -123,9 +137,15 @@ class Entry:
     tags: str = ""       # JSON {"subject": [...], "mood": [...], "palette": [...], "clip", "stats"}
     meta: str = ""       # JSON from the harpe sidecar: museum, styles, keywords, url
     genre: str = ""      # JSON list: subject-matter genres split out of the sidecar styles
+    pixels: str = ""     # AI-enhanced copy used for the pixels (originals/_enhanced/…), "" = the original
 
     def boxes(self) -> dict:
         return json.loads(self.variants)
+
+    @property
+    def image(self) -> str:
+        """File the pixels come from: the enhanced copy if there is one."""
+        return self.pixels or self.source
 
 
 # ── discovery metadata ────────────────────────────────────────────────────────
@@ -646,7 +666,7 @@ def refresh_thumbs(out: Path, index: dict[str, "Entry"], size: tuple[int, int]) 
         return 0
     for i, e in enumerate(index.values(), 1):
         try:
-            src = ImageOps.exif_transpose(Image.open(e.source)).convert("RGB")
+            src = ImageOps.exif_transpose(Image.open(e.image)).convert("RGB")
         except OSError as exc:  # source vanished mid-build; the next build drops it
             print(f"preview {i}/{len(index)}  skipped {e.title}: {exc}", flush=True)
             continue
@@ -669,6 +689,10 @@ def build(args) -> int:
     for root, f in iter_sources(roots):
         st = f.stat()
         stamp = f"{st.st_size}:{st.st_mtime_ns}"
+        enhanced = enhanced_for(f, (args.out / "originals").resolve())
+        if enhanced:
+            es = enhanced.stat()
+            stamp += f"+{es.st_size}:{es.st_mtime_ns}"
         key = str(f)
         seen.add(key)
         inner = f.relative_to(root).with_suffix(".jpg")
@@ -683,7 +707,7 @@ def build(args) -> int:
                 changed += 1
             continue
 
-        src = ImageOps.exif_transpose(Image.open(f)).convert("RGB")
+        src = ImageOps.exif_transpose(Image.open(enhanced or f)).convert("RGB")
         if sal is None and not is_16_9(*src.size):
             sal, sig = Saliency(), Signatures()
         plan, p = plan_variants(src, sal, sig)
@@ -703,7 +727,8 @@ def build(args) -> int:
 
         artist, title, year, meta = describe(root, f)
         index[key] = Entry(rel, artist, title, year, src.width, src.height,
-                           json.dumps(plan, separators=(",", ":")), key, stamp, meta=meta)
+                           json.dumps(plan, separators=(",", ":")), key, stamp, meta=meta,
+                           pixels=str(enhanced) if enhanced else "")
         changed += 1
         if changed % 10 == 0:  # an interrupted build keeps its progress
             save_index(index_path, index)
@@ -796,7 +821,7 @@ def set_wallpaper(args) -> int:
         target = stem_dir(args.out, ".variants", e.path) / f"{variant}.jpg"
         if not target.exists():
             size = tuple(int(v) for v in args.size.lower().split("x"))
-            src = ImageOps.exif_transpose(Image.open(e.source)).convert("RGB")
+            src = ImageOps.exif_transpose(Image.open(e.image)).convert("RGB")
             target.parent.mkdir(parents=True, exist_ok=True)
             render(src, variant, plan[variant]["box"], size).save(target, quality=95, subsampling=0)
     rc = subprocess.call(["omarchy-theme-bg-set", str(target)])

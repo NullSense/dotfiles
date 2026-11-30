@@ -1,0 +1,437 @@
+diff --git a/src/data.rs b/src/data.rs
+index d58fa1f..b9ed350 100644
+--- a/src/data.rs
++++ b/src/data.rs
+@@ -95,6 +95,35 @@ thread_local! {
+     static PARENT_PENDING: Cell<bool> = const { Cell::new(false) };
+ }
+ 
++thread_local! {
++    // Queries sent to elephant whose results have not all arrived. Elephant
++    // identifies an item by a hash of its text, value and subtext and crashes on
++    // an identifier it no longer has (a nil menu in menus.Activate), so an item
++    // activated while its menu is being re-queried (Enter right after typing,
++    // or after an AsyncReload) is held and replayed on the fresh item at the same
++    // position once the results are in.
++    static QUERIES_IN_FLIGHT: Cell<u32> = const { Cell::new(0) };
++    static HELD_ACTIVATION: std::cell::RefCell<Option<(u32, String, Action, Option<String>)>> =
++        const { std::cell::RefCell::new(None) };
++}
++
++fn replay_held_activation() {
++    let Some((pos, query, action, args)) = HELD_ACTIVATION.with(|h| h.borrow_mut().take()) else {
++        return;
++    };
++    let response = with_window(|w| {
++        w.selection
++            .item(pos)
++            .and_downcast::<QueryResponseObject>()
++            .map(|o| o.response())
++    });
++    if let Some(r) = response
++        && let Some(provider) = r.item.as_ref().map(|i| i.provider.clone())
++    {
++        activate_with_args(Some(r), &provider, &query, &action, args.as_deref());
++    }
++}
++
+ /// Back along the navigation history; false when there is none.
+ fn go_back() -> bool {
+     let Some((menu, pos)) = NAV_STACK.with(|s| s.borrow_mut().pop()) else {
+@@ -440,6 +469,10 @@ fn listen_loop() -> Result<(), Box<dyn std::error::Error>> {
+                     check_error();
+                     handle_changed_items();
+                     restore_selection_after_reload();
++                    QUERIES_IN_FLIGHT.set(QUERIES_IN_FLIGHT.get().saturating_sub(1));
++                    if QUERIES_IN_FLIGHT.get() == 0 {
++                        replay_held_activation();
++                    }
+                     set_keybind_hint();
+                     crate::ui::window::handle_preview();
+                 });
+@@ -664,7 +697,7 @@ fn query(text: &str) {
+                 eprintln!("send query socket error: {e}");
+                 handle_disconnect();
+             }
+-            _ => (),
++            _ => QUERIES_IN_FLIGHT.set(QUERIES_IN_FLIGHT.get() + 1),
+         }
+     }
+ }
+@@ -719,6 +752,8 @@ fn handle_emergency() {
+ 
+ fn handle_disconnect() {
+     set_is_connected(false);
++    QUERIES_IN_FLIGHT.set(0);
++    HELD_ACTIVATION.with(|h| h.borrow_mut().take());
+ 
+     thread::spawn(|| {
+         while let Err(err) = init_socket() {
+@@ -773,11 +808,42 @@ pub fn get_provider_state(provider: String) {
+ }
+ 
+ pub fn activate(item_option: Option<QueryResponse>, provider: &str, query: &str, action: &Action) {
++    activate_with_args(item_option, provider, query, action, None);
++}
++
++/// Open `provider` as a submenu from walker itself (an action in a "ui" preview):
++/// like elephant's menus:open, it goes on the navigation history so Esc returns.
++pub fn open_provider(provider: &str) {
++    let pos = with_window(|w| w.selection.selected());
++    let from = get_provider();
++    if !from.is_empty() && from != provider {
++        NAV_STACK.with(|s| s.borrow_mut().push((from, pos)));
++    }
++    set_global_provider_actions(None);
++    set_provider(provider.to_string());
++    set_input_text("");
++}
++
++/// `activate`, with the request's arguments set explicitly (instead of from the
++/// part of the query after the argument delimiter).
++pub fn activate_with_args(
++    item_option: Option<QueryResponse>,
++    provider: &str,
++    query: &str,
++    action: &Action,
++    args: Option<&str>,
++) {
+     if action.action == "menus:parent" {
+         if go_back() {
+             return;
+         }
+         PARENT_PENDING.set(true);
++    } else if item_option.is_some() && QUERIES_IN_FLIGHT.get() > 0 {
++        let pos = with_window(|w| w.selection.selected());
++        HELD_ACTIVATION.with(|h| {
++            *h.borrow_mut() = Some((pos, query.to_string(), action.clone(), args.map(str::to_string)))
++        });
++        return;
+     }
+ 
+     let cfg = get_config();
+@@ -839,6 +905,9 @@ pub fn activate(item_option: Option<QueryResponse>, provider: &str, query: &str,
+                 }
+                 req.provider = item.item.provider.clone();
+                 req.identifier = item.item.identifier.clone();
++                if let Some(a) = args {
++                    req.arguments = a.to_string();
++                }
+             }
+         }
+     } else if provider.starts_with("menus:") {
+diff --git a/src/preview/mod.rs b/src/preview/mod.rs
+index 2c4281c..2b4f3eb 100644
+--- a/src/preview/mod.rs
++++ b/src/preview/mod.rs
+@@ -130,18 +130,180 @@ struct UiPreview {
+     labels: std::collections::HashMap<String, String>,
+     #[serde(default)]
+     colors: std::collections::HashMap<String, String>,
++    /// Buttons (by object id) and what they run; others are hidden.
++    #[serde(default)]
++    actions: std::collections::HashMap<String, UiAction>,
++    /// Run on Backspace while the preview has the keyboard.
++    #[serde(default)]
++    back: Option<UiAction>,
+ }
+ 
+ thread_local! {
+     static UI_COLORS: gtk4::CssProvider = {
+         let p = gtk4::CssProvider::new();
+         if let Some(display) = gtk4::gdk::Display::default() {
+-            gtk4::style_context_add_provider_for_display(&display, &p, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
++            // above the theme (user priority), whose `* { all: unset }` would win
++            gtk4::style_context_add_provider_for_display(&display, &p, gtk4::STYLE_PROVIDER_PRIORITY_USER + 10);
+         }
+         p
+     };
+ }
+ 
++/// An action of a "ui" preview button: run on Enter / click (`alt` on Ctrl+Enter).
++/// `open` = a provider to open afterwards as a submenu (e.g. "menus:x").
++#[derive(serde::Deserialize, Clone, Default)]
++struct UiAction {
++    action: String,
++    #[serde(default)]
++    args: String,
++    #[serde(default)]
++    after: Option<crate::keybinds::AfterAction>,
++    #[serde(default)]
++    open: Option<String>,
++    #[serde(default)]
++    alt: Option<Box<UiAction>>,
++}
++
++impl UiAction {
++    fn run(&self) {
++        crate::ui::window::run_ui_action(
++            &self.action,
++            &self.args,
++            self.after.clone().unwrap_or(crate::keybinds::AfterAction::Nothing),
++            self.open.as_deref(),
++        );
++    }
++}
++
++#[derive(Default)]
++struct UiFocus {
++    root: Option<gtk4::Widget>,
++    actions: std::collections::HashMap<String, UiAction>,
++    back: Option<UiAction>,
++    order: Vec<String>,
++    active: bool,
++    last: Option<String>,
++}
++
++thread_local! {
++    static UI_FOCUS: RefCell<UiFocus> = RefCell::new(UiFocus::default());
++}
++
++pub fn ui_focus_active() -> bool {
++    UI_FOCUS.with(|f| f.borrow().active)
++}
++
++fn focused_button_id() -> Option<String> {
++    let root = UI_FOCUS.with(|f| f.borrow().root.clone())?;
++    let window = root.root()?;
++    let mut w = gtk4::prelude::RootExt::focus(&window)?;
++    loop {
++        if let Some(id) = w.widget_name().strip_prefix("uibtn-") {
++            return Some(id.to_string());
++        }
++        w = w.parent()?;
++    }
++}
++
++fn focus_button(id: &str) -> bool {
++    let Some(root) = UI_FOCUS.with(|f| f.borrow().root.clone()) else {
++        return false;
++    };
++    let mut found = None;
++    let mut stack = vec![root];
++    while let Some(w) = stack.pop() {
++        if w.widget_name() == format!("uibtn-{id}") {
++            found = Some(w);
++            break;
++        }
++        let mut c = w.first_child();
++        while let Some(ch) = c {
++            c = ch.next_sibling();
++            stack.push(ch);
++        }
++    }
++    found.is_some_and(|w| w.is_visible() && w.grab_focus())
++}
++
++/// Tab: move the keyboard into the preview (the last focused button, else the first).
++pub fn enter_ui_focus() -> bool {
++    let (order, last) = UI_FOCUS.with(|f| {
++        let f = f.borrow();
++        (f.order.clone(), f.last.clone())
++    });
++    let ok = last.iter().chain(order.iter()).any(|id| focus_button(id));
++    UI_FOCUS.with(|f| f.borrow_mut().active = ok);
++    ok
++}
++
++pub fn leave_ui_focus() {
++    UI_FOCUS.with(|f| f.borrow_mut().active = false);
++    crate::ui::window::with_window(|w| {
++        if let Some(input) = &w.input {
++            input.grab_focus();
++        }
++    });
++}
++
++/// Keys while the preview has the keyboard: arrows move between its buttons,
++/// Enter runs the focused one (Ctrl+Enter its alternative), Backspace goes back,
++/// Tab / Escape return to the list. Other keys return to the list too.
++pub fn handle_ui_key(k: gtk4::gdk::Key, m: gtk4::gdk::ModifierType) -> bool {
++    use gtk4::DirectionType as D;
++    use gtk4::gdk::Key;
++    let Some(root) = UI_FOCUS.with(|f| f.borrow().root.clone()) else {
++        leave_ui_focus();
++        return false;
++    };
++    match k {
++        Key::Up | Key::Down | Key::Left | Key::Right => {
++            let dir = match k {
++                Key::Up => D::Up,
++                Key::Down => D::Down,
++                Key::Left => D::Left,
++                _ => D::Right,
++            };
++            root.child_focus(dir);
++            if let Some(id) = focused_button_id() {
++                UI_FOCUS.with(|f| f.borrow_mut().last = Some(id));
++            }
++            true
++        }
++        Key::Return | Key::KP_Enter => {
++            let Some(id) = focused_button_id() else {
++                return true;
++            };
++            let act = UI_FOCUS.with(|f| f.borrow().actions.get(&id).cloned());
++            if let Some(a) = act {
++                UI_FOCUS.with(|f| f.borrow_mut().last = Some(id));
++                let ctrl = m.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
++                match (&a.alt, ctrl) {
++                    (Some(alt), true) => alt.run(),
++                    _ => a.run(),
++                }
++                if a.open.is_some() && !ctrl {
++                    leave_ui_focus();
++                }
++            }
++            true
++        }
++        Key::BackSpace => {
++            if let Some(b) = UI_FOCUS.with(|f| f.borrow().back.clone()) {
++                b.run();
++            }
++            true
++        }
++        Key::Tab | Key::ISO_Left_Tab | Key::Escape => {
++            leave_ui_focus();
++            true
++        }
++        _ => {
++            leave_ui_focus();
++            false
++        }
++    }
++}
++
+ fn show_ui_preview(item: &Item, preview: &GtkBox) {
+     let Ok(ui) = serde_json::from_str::<UiPreview>(&item.preview) else {
+         return;
+@@ -198,11 +360,58 @@ fn show_ui_preview(item: &Item, preview: &GtkBox) {
+     }
+     UI_COLORS.with(|p| p.load_from_string(&css));
+ 
++    // Buttons: the ones with an action become focusable and clickable (in the
++    // template's order); the rest are hidden.
++    let mut order = Vec::new();
++    for obj in b.objects() {
++        let Some(button) = obj.downcast_ref::<gtk4::Button>() else {
++            continue;
++        };
++        let Some(id) = obj.downcast_ref::<gtk4::Buildable>().and_then(|o| o.buildable_id()) else {
++            continue;
++        };
++        let id = id.to_string();
++        match ui.actions.get(&id) {
++            Some(act) => {
++                button.set_widget_name(&format!("uibtn-{id}"));
++                button.set_focusable(true);
++                let act = act.clone();
++                button.connect_clicked(move |_| act.run());
++                order.push(id);
++            }
++            None => button.set_visible(false),
++        }
++    }
++    let template_order: Vec<String> = b
++        .objects()
++        .iter()
++        .filter_map(|o| o.downcast_ref::<gtk4::Buildable>().and_then(|o| o.buildable_id()))
++        .map(|s| s.to_string())
++        .filter(|id| order.contains(id))
++        .collect();
++
+     while let Some(child) = preview.first_child() {
+         child.unparent();
+     }
+     preview.append(&root);
+     preview.set_visible(true);
++
++    let was_active = UI_FOCUS.with(|f| {
++        let mut f = f.borrow_mut();
++        f.root = Some(root.clone());
++        f.actions = ui.actions.clone();
++        f.back = ui.back.clone();
++        f.order = template_order;
++        f.active
++    });
++    if was_active {
++        // rebuilt while the keyboard was in it (e.g. after a peek): stay in it
++        glib::idle_add_local_once(|| {
++            if !enter_ui_focus() {
++                leave_ui_focus();
++            }
++        });
++    }
+ }
+ 
+ pub fn handle_preview(item: &Item, preview: &GtkBox, builder: &Builder) {
+diff --git a/src/providers/mod.rs b/src/providers/mod.rs
+index eed2102..0a852ad 100644
+--- a/src/providers/mod.rs
++++ b/src/providers/mod.rs
+@@ -175,7 +175,8 @@ thread_local! {
+     static ICON_COLORS: (gtk4::CssProvider, std::cell::RefCell<HashSet<String>>) = {
+         let p = gtk4::CssProvider::new();
+         if let Some(display) = gtk4::gdk::Display::default() {
+-            gtk4::style_context_add_provider_for_display(&display, &p, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
++            // above the theme (user priority), whose `* { all: unset }` would win
++            gtk4::style_context_add_provider_for_display(&display, &p, gtk4::STYLE_PROVIDER_PRIORITY_USER + 10);
+         }
+         (p, std::cell::RefCell::new(HashSet::new()))
+     };
+diff --git a/src/ui/window.rs b/src/ui/window.rs
+index 9552206..8ce5cc5 100644
+--- a/src/ui/window.rs
++++ b/src/ui/window.rs
+@@ -660,6 +660,16 @@ fn setup_keyboard_handling(ui: &WindowData) {
+ 
+         let m = m & !ModifierType::LOCK_MASK;
+ 
++        // "ui" previews with buttons: Tab moves the keyboard into the preview,
++        // where arrows/Enter/Backspace/Tab/Escape are handled (preview::handle_ui_key).
++        if crate::preview::ui_focus_active() {
++            if crate::preview::handle_ui_key(k, m) {
++                return gtk4::glib::Propagation::Stop;
++            }
++        } else if k == gdk::Key::Tab && m.is_empty() && crate::preview::enter_ui_focus() {
++            return gtk4::glib::Propagation::Stop;
++        }
++
+         let handled = with_window(|w| {
+             if !is_connected() && !is_dmenu() {
+                 if let Some(action) = get_bind(k, m, is_grid())
+@@ -775,6 +785,34 @@ pub fn reset_actions_menu() {
+     }
+ }
+ 
++/// Run an action of the selected item from a "ui" preview widget: `args` go to
++/// elephant as the activation's arguments; then either open `open` (a provider,
++/// as a submenu on the navigation history) or apply `after` as for a key bind.
++pub fn run_ui_action(action: &str, args: &str, after: AfterAction, open: Option<&str>) {
++    let Some(r) = get_selected_query_response() else {
++        return;
++    };
++    let Some(provider) = r.item.as_ref().map(|i| i.provider.clone()) else {
++        return;
++    };
++    let (query, app) = with_window(|w| {
++        (w.input.as_ref().map(Entry::text).unwrap_or_default().to_string(), w.app.clone())
++    });
++    let a = Action {
++        action: action.to_string(),
++        default: None,
++        unset: None,
++        bind: None,
++        after: Some(after.clone()),
++        label: None,
++    };
++    crate::data::activate_with_args(Some(r), &provider, &query, &a, Some(args));
++    match open {
++        Some(p) => crate::data::open_provider(p),
++        None => handle_after(&after, &app, query),
++    }
++}
++
+ fn handle_after(a: &AfterAction, app: &Application, query: String) {
+     match a {
+         AfterAction::Close => {

@@ -57,6 +57,26 @@ without `--locked`.
 - An item icon `color:#rrggbb` shows the item's image widget filled with that
   colour (a CSS background on the real widget), for the picker's palette rows.
 
+## 0006: interactive "ui" previews; activations wait for running queries
+
+- A "ui" preview's JSON may give buttons actions:
+  `"actions": {"<button id>": {"action", "args", "after", "open", "alt": {…}}}`
+  and `"back": {…}`. Those GtkButtons become focusable and clickable (others are
+  hidden); the action runs as an elephant activation of the selected item with
+  `args` as its arguments, then `after` (AsyncReload, Close…) or, with `open`,
+  opens that provider as a submenu on the navigation history. Tab moves the
+  keyboard into the preview: arrows move between buttons, Enter runs one
+  (Ctrl+Enter its `alt`), Backspace runs `back`, Tab / Escape return to the list;
+  a rebuilt preview keeps the keyboard. The wallpaper picker uses it for the
+  similar paintings, collections, fits and colours beside its list.
+- "ui" colour rules and `color:` icons load above the theme (user priority):
+  the theme's `* { all: unset }` otherwise left the swatches empty.
+- Elephant hashes an item's text/value/subtext into its identifier and crashes
+  (nil menu in menus.Activate) on one it no longer has. While a query is in
+  flight an activation is held and replayed on the fresh item at the same
+  position when the results are in (Enter right after typing, or after an
+  AsyncReload, used to crash elephant).
+
 ## Install
 
 Installed as `~/.local/bin/walker` (ahead of `/usr/bin/walker` from walker-bin

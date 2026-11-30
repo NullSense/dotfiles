@@ -357,8 +357,19 @@ function M.context(rows)
   for _, r in ipairs(rows) do
     by_source[r.source] = r
   end
+  local gallery = M.read_gallery()
+  local member_of = {}
+  for _, k in ipairs(gallery.kinds) do
+    for _, c in ipairs(k.collections or {}) do
+      local col = { kind = k.key, name = c.value, spec = k.key .. "\t" .. c.value }
+      for _, src in ipairs(c.members or {}) do
+        member_of[src] = member_of[src] or {}
+        table.insert(member_of[src], col)
+      end
+    end
+  end
   return { current = M.current(), favs = favs, fits = M.read_fits(), rows = rows, by_source = by_source,
-           gallery = M.read_gallery() }
+           gallery = gallery, member_of = member_of }
 end
 
 -- ── submenu values ───────────────────────────────────────────────────────────
@@ -398,8 +409,13 @@ function M.fresh(parents, kind)
   local seen = (st[1] and st[1] ~= "" and jsonDecode(st[1])) or {}
   local pick, focus = st[2] or "", st[3] or ""
   local newest = -1
+  local all = {}
   for _, p in ipairs(parents) do
-    local v = lastMenuValue(p) or ""
+    table.insert(all, p)
+  end
+  table.insert(all, "@jump") -- a button in a preview (M.jump)
+  for _, p in ipairs(all) do
+    local v = p == "@jump" and M.jump_value() or (lastMenuValue(p) or "")
     if v ~= (seen[p] or "") then
       seen[p] = v
       local k, payload = untag(v)
@@ -409,7 +425,7 @@ function M.fresh(parents, kind)
       end
     end
   end
-  setState({ jsonEncode(seen), pick, focus })
+  setState({ jsonEncode(seen), pick, focus, st[4] or "", st[5] or "" })
   return focus ~= "" and focus or pick
 end
 
@@ -417,8 +433,77 @@ end
 function M.focus(value)
   local st = state()
   local _, payload = untag(value)
-  setState({ st[1] or "", st[2] or "", payload })
+  setState({ st[1] or "", st[2] or "", payload, st[4] or "", st[5] or "" })
 end
+
+-- ── the preview panel's actions ──────────────────────────────────────────────
+-- The preview's buttons (walker "ui" previews, patch 0006; Tab moves the
+-- keyboard there) run these lua: actions of the selected row with arguments:
+--   Peek(args = source)   show that painting's card in the panel (args "" = back)
+--   ApplySrc(source)      make it the wallpaper with its fit
+--   ApplyFit("v\tsrc")    apply fit v of painting src (and remember it)
+--   Jump("c|spec" | "h|#hex")   hand a collection / colour to the menu walker opens next
+-- Peeks are per row: state slots 4-5 = { row key, json stack of sources }.
+local RUN = (os.getenv("XDG_RUNTIME_DIR") or "/tmp") .. "/wallpaper-picker"
+local PANEL_ACTIONS = { peek = "lua:Peek", applysrc = "lua:ApplySrc", applyfit = "lua:ApplyFit", jump = "lua:Jump" }
+
+local function row_key(value)
+  return ((value or ""):gsub("\t[^\t]*$", ""))
+end
+
+function M.peek(value, args)
+  local st = state()
+  local key = row_key(value)
+  local stack = (st[4] == key and st[5] and st[5] ~= "" and jsonDecode(st[5])) or {}
+  if args == nil or args == "" then
+    table.remove(stack)
+  else
+    table.insert(stack, args)
+  end
+  setState({ st[1] or "", st[2] or "", st[3] or "", key, jsonEncode(stack) })
+end
+
+-- The painting peeked on row `value`, if any (and how deep).
+function M.peeked(value)
+  local st = state()
+  if st[4] ~= row_key(value) or not st[5] or st[5] == "" then
+    return nil
+  end
+  local stack = jsonDecode(st[5]) or {}
+  return stack[#stack], #stack
+end
+
+function M.jump(args)
+  os.execute("mkdir -p " .. M.sh(RUN))
+  local fh = io.open(RUN .. "/jump", "w")
+  if fh then
+    fh:write(args .. "\t" .. string.format("%d", math.floor(os.clock() * 1e6)))
+    fh:close()
+  end
+end
+
+-- The last Jump, as a tagged value (an extra "parent" for M.fresh).
+function M.jump_value()
+  local fh = io.open(RUN .. "/jump", "r")
+  if not fh then
+    return ""
+  end
+  local v = fh:read("*a") or ""
+  fh:close()
+  return v
+end
+
+Peek = function(value, args) M.peek(value, args) end
+ApplySrc = function(_, args)
+  os.execute("wallpaper-crop --set auto " .. M.sh(args) .. " >/dev/null 2>&1 &")
+end
+ApplyFit = function(_, args)
+  local v, src = (args or ""):match("^(%a+)\t(.*)$")
+  if v then
+    os.execute("wallpaper-crop --set " .. v .. " " .. M.sh(src) .. " >/dev/null 2>&1")
+  end
+end
+Jump = function(_, args) M.jump(args or "") end
 
 -- ── search ranking ───────────────────────────────────────────────────────────
 -- The Lua side decides which entries match and in what order; elephant still
@@ -527,10 +612,13 @@ M.count = count
 -- Real widgets, not pictures of them: walker's "ui" preview type (patch 0004)
 -- builds the theme's preview_<template>.xml and fills its widgets by id from this
 -- JSON: pictures (files), labels (text; empty = hidden), colors (backgrounds).
-local function ui(template, pictures, labels, colors)
-  local t = { template = template, pictures = pictures, labels = labels }
+local function ui(template, pictures, labels, colors, actions, back)
+  local t = { template = template, pictures = pictures, labels = labels, back = back }
   if next(colors) then -- an empty Lua table encodes as [], not {}
     t.colors = colors
+  end
+  if actions and next(actions) then
+    t.actions = actions
   end
   return jsonEncode(t), "ui"
 end
@@ -552,19 +640,29 @@ end
 -- A painting (preview_card.xml): its smart crop, its 4 most similar paintings
 -- with title and artist, the caption and its palette. Until a build has made
 -- main.jpg, the plain preview of its fit.
-function M.card(r, ctx)
+local VARIANT_NAMES = { smart = "Smart crop", closer = "Closer", closest = "Closest", center = "Centered",
+                        full = "Full painting" }
+local VARIANT_ORDER = { "smart", "closer", "closest", "center", "full" }
+local CHIP_KINDS = { "artist", "movement", "subject", "mood", "genre", "era" }
+
+-- `via` = { title, depth } when this card is peeked from another painting.
+function M.card(r, ctx, via)
   local main = M.lib .. "/.thumbs/" .. r.stem .. "/main.jpg"
   if not M.exists(main) then
     return M.thumb(r, M.fit_of(r, ctx.fits)), "file"
   end
   local pics, colors = { Main = main }, {}
+  local actions = {
+    MainButton = { action = "applysrc", args = r.source, after = "Close" },
+  }
   local subject, mood = r.tag.subject or {}, r.tag.mood or {}
   local labels = {
     Title = r.title,
     Meta = table.concat(push({}, r.artist ~= "" and r.artist or "My backgrounds", r.year, r.movements[1]), "  ·  "),
     Tags = table.concat(push({}, subject[1], subject[2], mood[1], mood[2]), "   "):upper(),
-    Info = table.concat(push({}, r.info.museum, r.src_w .. "×" .. r.src_h .. " px",
-                             r.pixels ~= "" and "AI-enhanced copy" or nil), "  ·  "),
+    Info = table.concat(push({}, via and ("⌫ back to " .. via.title) or nil, r.info.museum,
+                             r.src_w .. "×" .. r.src_h .. " px", r.pixels ~= "" and "AI-enhanced copy" or nil),
+                        "  ·  "),
   }
   local i = 0
   for _, s in ipairs(r.near) do
@@ -574,19 +672,49 @@ function M.card(r, ctx)
       pics["Near" .. i] = M.tile(n)
       labels["Near" .. i .. "Title"] = n.title
       labels["Near" .. i .. "Sub"] = who(n)
+      actions["Near" .. i .. "Button"] = { action = "peek", args = n.source, after = "AsyncReload",
+                                          alt = { action = "applysrc", args = n.source, after = "Close" } }
       if i == 4 then
         break
       end
     end
   end
+  -- its collections, as chips
+  local c_i = 0
+  for _, kind in ipairs(CHIP_KINDS) do
+    for _, c in ipairs(ctx.member_of[r.source] or {}) do
+      if c.kind == kind and c_i < 8 then
+        c_i = c_i + 1
+        labels["Chip" .. c_i .. "Label"] = c.name
+        actions["Chip" .. c_i .. "Button"] = { action = "jump", args = "c|" .. c.spec,
+                                              open = "menus:wallpaperCollection" }
+      end
+    end
+  end
+  -- its fits
+  local fit = M.fit_of(r, ctx.fits)
+  local f_i = 0
+  for _, key in ipairs(VARIANT_ORDER) do
+    if r.plan[key] then
+      f_i = f_i + 1
+      labels["Fit" .. f_i .. "Label"] = VARIANT_NAMES[key] .. (key == fit and " ✓" or "")
+      actions["Fit" .. f_i .. "Button"] = { action = "applyfit", args = key .. "\t" .. r.source, after = "AsyncReload" }
+    end
+  end
   swatches(ctx.gallery.swatches[r.source], labels, colors)
-  return ui("card", pics, labels, colors)
+  for n, hex in ipairs(ctx.gallery.swatches[r.source] or {}) do
+    if n <= 5 then
+      actions["Swatch" .. n .. "Button"] = { action = "jump", args = "h|" .. hex, open = "menus:wallpaperColour" }
+    end
+  end
+  local back = via and { action = "peek", args = "", after = "AsyncReload" } or nil
+  return ui("card", pics, labels, colors, actions, back)
 end
 
 -- A group (preview_mosaic.xml): 12 tiles { picture, title, subtitle } over a
 -- caption { title, meta, tags, info } and a palette.
 function M.mosaic(tiles, cap, hexes)
-  local pics, colors = {}, {}
+  local pics, colors, actions = {}, {}, {}
   local labels = { Title = cap.title, Meta = cap.meta or "", Info = cap.info or "",
                    Tags = table.concat(cap.tags or {}, "   "):upper() }
   for i, t in ipairs(tiles) do
@@ -596,9 +724,20 @@ function M.mosaic(tiles, cap, hexes)
     pics["Tile" .. i] = t[1]
     labels["Tile" .. i .. "Title"] = t[2]
     labels["Tile" .. i .. "Sub"] = t[3]
+    if t.act then
+      actions["Tile" .. i .. "Button"] = t.act
+    elseif t[4] then -- a painting: show its card here, Ctrl+Enter applies
+      actions["Tile" .. i .. "Button"] = { action = "peek", args = t[4], after = "AsyncReload",
+                                          alt = { action = "applysrc", args = t[4], after = "Close" } }
+    end
   end
   swatches(hexes, labels, colors)
-  return ui("mosaic", pics, labels, colors)
+  for n, hex in ipairs(hexes or {}) do
+    if n <= 5 then
+      actions["Swatch" .. n .. "Button"] = { action = "jump", args = "h|" .. hex, open = "menus:wallpaperColour" }
+    end
+  end
+  return ui("mosaic", pics, labels, colors, actions)
 end
 
 -- Tiles and a palette (the leading colour of the first 5) for paintings by source.
@@ -607,7 +746,7 @@ local function painting_tiles(sources, ctx)
   for _, s in ipairs(sources or {}) do
     local r = ctx.by_source[s]
     if r then
-      table.insert(tiles, { M.tile(r), r.title, who(r) })
+      table.insert(tiles, { M.tile(r), r.title, who(r), r.source })
       local sw = ctx.gallery.swatches[s]
       if #hexes < 5 and sw and sw[1] then
         table.insert(hexes, sw[1])
@@ -641,7 +780,9 @@ function M.kind_preview(k, ctx)
   for i, c in ipairs(k.collections or {}) do
     local r = ctx.by_source[c.members[1]]
     if i <= 12 and r then
-      table.insert(tiles, { M.tile(r), c.value, count(c.count, "painting") })
+      table.insert(tiles, { M.tile(r), c.value, count(c.count, "painting"),
+                            act = { action = "jump", args = "c|" .. k.key .. "\t" .. c.value,
+                                    open = "menus:wallpaperCollection" } })
       local sw = ctx.gallery.swatches[r.source]
       if #hexes < 5 and sw and sw[1] then
         table.insert(hexes, sw[1])
@@ -692,9 +833,8 @@ function M.painting(r, ctx, card, focus)
   e.Preview, e.PreviewType = M.card(r, ctx)
   if focus then
     e.Actions.details = "lua:Focus"
-  elseif card then
-    e.SubMenu = card
   end
+  -- (`card` is unused: Enter applies, the card is the preview panel beside the list)
   return e
 end
 
@@ -1201,6 +1341,40 @@ function M.choice_entries(key)
     })
   end
   return entries
+end
+
+-- Every list screen: rows get the panel's lua: actions (any row's preview may
+-- hold buttons), and a row with a peek shows the peeked painting's card.
+local ZW_RE = { "\226\128\139", "\226\128\140", "\226\128\141", "\226\129\160" }
+
+function M.panel(entries)
+  local ctx
+  for _, e in ipairs(entries) do
+    e.Actions = e.Actions or {}
+    for k, v in pairs(PANEL_ACTIONS) do
+      e.Actions[k] = v
+    end
+    local src, depth = M.peeked(e.Value)
+    if src then
+      ctx = ctx or M.context()
+      local r = ctx.by_source[src]
+      if r then
+        local title = e.Text
+        for _, z in ipairs(ZW_RE) do
+          title = title:gsub(z, "")
+        end
+        e.Preview, e.PreviewType = M.card(r, ctx, { title = title, depth = depth })
+      end
+    end
+  end
+  return entries
+end
+
+for _, name in ipairs({ "home_entries", "shelf_entries", "browse_entries", "facet_entries", "colour_entries" }) do
+  local screen = M[name]
+  M[name] = function(...)
+    return M.panel(screen(...))
+  end
 end
 
 return M

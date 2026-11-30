@@ -105,6 +105,29 @@ model_list:
       backend: "vLLM v0.25.0 CUDA (RTX 5090, NVFP4-native on Blackwell) via llama-swap"
       role: "sift embed candidate. ⚠ /v1/embeddings needs 'query: '/'passage: ' prefixes client-side; 2048-dim ⇒ separate sift vector-config, never a drop-in for 2560-dim `embed`"
       source_url: https://huggingface.co/nvidia/Nemotron-3-Embed-1B-NVFP4
+- model_name: clipstral
+  litellm_params:
+    model: openai/clipstral                 # → llama-swap wallpaper-vision (alias clipstral) /v1/embeddings
+    api_base: http://127.0.0.1:9292/v1
+    api_key: "none"
+    input_cost_per_token: 0
+    output_cost_per_token: 0
+    tags: ["embedding", "local", "multimodal", "vision"]
+    # Retries off for the reason on embed-nemotron: the slow failure is a cold load
+    # (~8 s Clipstral), which a retry only repeats. 120 s bounds one cold start.
+    num_retries: 0
+    max_retries: 0
+    timeout: 120
+  model_info:
+    engine: "fastapi-uv"
+    hf_repo: "mistralai/Mistral-Multimodal-Embed-1B"
+    mode: embedding
+    output_vector_size: 1024
+    metadata:
+      display_name: "Embed · Clipstral (Mistral Multimodal Embed 1B, text+image, 1024-dim)"
+      backend: "transformers bf16 (trust_remote_code @4d0e936) in the wallpaper-vision server via llama-swap"
+      role: "wallpaper-crop tagger + painting embeddings. Images go in `input` as data:image/...;base64 strings (one vector each); text as plain strings. Send header x-litellm-enable-message-redaction: true for images so traces don't carry the base64."
+      source_url: https://huggingface.co/mistralai/Mistral-Multimodal-Embed-1B
 - model_name: rerank-nemotron
   litellm_params:
     model: hosted_vllm/nemotron-rerank-1b   # hosted_vllm rerank provider — parses vLLM's document-OBJECT results (infinity/ chokes on them: "document.text should be a valid string", verified 2026-07-22); URL: {api_base}/rerank → llama-swap → vLLM

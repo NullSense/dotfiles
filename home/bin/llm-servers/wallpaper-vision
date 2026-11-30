@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# wallpaper-vision — the wallpaper library's vision models (wallpaper-crop is the client):
+#   /v1/embeddings  mistralai/Mistral-Multimodal-Embed-1B @4d0e936 ("Clipstral"), text+image, 1024-dim
+#   /v1/saliency    DeepGaze MSDB @c7db17e (CLIP RN50x64 + DINOv2 backbones), fixation log-density
+#   /v1/text-boxes  RapidOCR 3.10 PP-OCR text detection (ONNX Runtime, CPU)
+# Server + API contract: wallpaper-vision.py next to this file (PEP 723 script, every
+# dependency pinned by wallpaper-vision.py.lock; `uv lock --script wallpaper-vision.py` to bump).
+#
+# Why a plain uv env and not a container: the models are three research checkpoints with no
+# serving engine (vLLM/Infinity/TEI can't run DeepGaze or RapidOCR, and Clipstral is
+# trust_remote_code), so the server is ~200 lines of FastAPI either way; uv reuses the
+# torch cu128 wheels wallpaper-crop already resolved, and the weights stay in the host caches
+# (~/.cache/huggingface/hub, ~/.cache/torch/hub) with no image to rebuild.
+# One process, not three: a library build needs all three in the same pass, so one cold start
+# and one matrix var; each model still loads lazily on its first request (a text-only
+# embedder caller never loads DeepGaze).
+#
+# MEASURED 2026-11-30 (RTX 5090, nvidia-smi on this process): 4.1 GB VRAM with both models loaded
+# and idle, 10.6 GB peak during a DeepGaze pass on a 1024-px image; saliency 0.28-0.37 s/image
+# server-side with TF32 matmuls (crop boxes identical to the old in-process fp32 on 22 paintings).
+#
+# llama-swap-MANAGED, dynamic port (env PORT=${PORT}); PORT=8019 for manual runs.
+set -euo pipefail
+: "${PORT:=8019}"
+here="$(dirname "$(readlink -f "$0")")"
+
+# Host memory cap, same policy as the vLLM wrappers' --memory: swap = 0 so it never swaps.
+# MEASURED 2026-11-30: cgroup memory.peak 7.2 GiB (page cache of the weight reads included),
+# 4.2 GiB resident with both models loaded and idle.
+MEMORY="${MEMORY:-12G}"
+
+export PORT HOST=127.0.0.1
+export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"   # pinned revision is in the hub cache; never download at serve time
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-$HOME/.cache/uv}"
+
+# The scope moves this process into its own cgroup, then execs uv in place, so llama-swap's
+# SIGTERM still reaches it (uv forwards signals to the python child).
+exec systemd-run --user --scope --quiet --collect \
+  -p MemoryMax="$MEMORY" -p MemorySwapMax=0 \
+  -- uv run --locked --script "$here/wallpaper-vision.py" "$@"

@@ -33,4 +33,6 @@ export HARPE_DUMP_DATASET
 # then crops and tags them. General image grabs still land in ~/Pictures/harpe.
 : "${HARPE_ART_DIR:=$HOME/Pictures/wallpapers/originals}"
 export HARPE_ART_DIR
-exec node "$HOME/Programming/harpe-site/packages/cli/dist/cli.js" "$@"
+# run.sh picks a real node (skips proto/mise shims: proto's shim prints an NDJSON
+# notice to stdout in agent environments, which broke `harpe --json`).
+exec "$HOME/Programming/harpe-site/packages/cli/bin/run.sh" "$@"

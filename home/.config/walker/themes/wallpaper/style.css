@@ -28,6 +28,7 @@
 }
 
 .tile .item-image {
+  -gtk-icon-transform: none;
   margin: 0;
   border-radius: 3px;
 }

@@ -1,9 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- One row of the wallpaper picker's list (painting, collection, kind, shortcut
-     or fit): a 16:9 thumbnail (the entry's Icon: the painting's 640x360 tile.jpg
-     or a fit's preview, loaded by walker into the GtkPicture) beside title and
-     subtitle. The same file serves every picker list: the other
-     item_menus-*.xml are links to it. -->
+<!-- Shared row template. The overlay measures the logical slot independently of its texture. -->
 <interface>
   <requires lib="gtk" version="4.0"></requires>
   <object class="GtkBox" id="ItemBox">
@@ -14,17 +10,20 @@
     <property name="orientation">horizontal</property>
     <property name="spacing">14</property>
     <child>
-      <object class="GtkPicture" id="ItemImage">
-        <style>
-          <class name="item-image"></class>
-        </style>
-        <!-- fixed size so rows don't jump while thumbnails load -->
-        <property name="content-fit">cover</property>
-        <property name="can-shrink">true</property>
+      <object class="GtkOverlay">
         <property name="width-request">160</property>
         <property name="height-request">90</property>
-        <property name="hexpand">false</property>
+        <property name="halign">start</property>
         <property name="valign">center</property>
+        <child type="overlay">
+          <object class="GtkPicture" id="ItemImage">
+            <style><class name="item-image"/></style>
+            <property name="content-fit">contain</property>
+            <property name="can-shrink">true</property>
+            <property name="width-request">160</property>
+            <property name="height-request">90</property>
+          </object>
+        </child>
       </object>
     </child>
     <child>

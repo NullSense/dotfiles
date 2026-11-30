@@ -1,0 +1,31 @@
+diff --git a/src/preview/mod.rs b/src/preview/mod.rs
+index 8a9dfe0..e043b41 100644
+--- a/src/preview/mod.rs
++++ b/src/preview/mod.rs
+@@ -317,6 +317,26 @@ impl PreviewWidget {
+ 
+     fn preview_image(&self, file_path: &str) -> Result<(), Box<dyn std::error::Error>> {
+         let picture = Picture::new();
++        // A theme with pre-rendered images owns the pixel dimensions. Keep the
++        // texture out of the stack's natural-size measurement on HiDPI screens.
++        if self.preview_area.has_css_class("native-image-preview") {
++            picture.set_content_fit(ContentFit::ScaleDown);
++            let frame = gtk4::Overlay::new();
++            frame.add_overlay(&picture);
++            self.preview_area.add_child(&frame);
++            self.preview_area.set_visible_child(&frame);
++            let file = gio::File::for_path(file_path);
++            glib::spawn_future_local(async move {
++                match file.load_bytes_future().await {
++                    Ok((bytes, _)) => match gtk4::gdk::Texture::from_bytes(&bytes) {
++                        Ok(texture) => picture.set_paintable(Some(&texture)),
++                        Err(e) => eprintln!("Failed to decode preview: {e}"),
++                    },
++                    Err(e) => eprintln!("Failed to read preview: {e}"),
++                }
++            });
++            return Ok(());
++        }
+         picture.set_content_fit(ContentFit::Contain);
+ 
+         let scrolled = ScrolledWindow::new();

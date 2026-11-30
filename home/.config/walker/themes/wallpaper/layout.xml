@@ -106,6 +106,8 @@
                 </child>
                 <child>
                   <object class="GtkBox" id="Preview">
+                    <property name="halign">center</property>
+                    <property name="valign">center</property>
                     <style>
                       <class name="preview"></class>
                     </style>

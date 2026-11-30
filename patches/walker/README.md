@@ -39,6 +39,12 @@ flight an activation is held and replayed on the fresh item at the same
 position when the results are in (Enter right after typing, or after an
 AsyncReload, used to crash elephant).
 
+## 0005: display prepared image previews at native resolution
+
+A theme can add the `native-image-preview` class to `PreviewStack`. Walker loads
+the file directly into a scale-down GtkPicture. The overlay keeps a HiDPI
+texture's natural size from expanding the logical preview box.
+
 ## Install
 
 Installed as `~/.local/bin/walker` (ahead of `/usr/bin/walker` from walker-bin
@@ -53,7 +59,7 @@ After a walker-bin upgrade, rebuild against the new tag (or delete
     git clone --depth 1 --branch v<version> https://github.com/abenz1267/walker.git "$root/walker"
     # the series, in order (named, not globbed: superseded patch files may linger here)
     for p in 0001-keep-selection-on-async-reload 0002-reachable-hints-and-back-navigation-cursor \
-             0003-esc-follows-navigation-history 0004-hold-activations-while-querying; do
+             0003-esc-follows-navigation-history 0004-hold-activations-while-querying 0005-native-image-preview; do
       git -C "$root/walker" apply ~/.dotfiles/patches/walker/$p.patch
     done
     CARGO_TARGET_DIR="$root/target" cargo build --release --locked --manifest-path "$root/walker/Cargo.toml"

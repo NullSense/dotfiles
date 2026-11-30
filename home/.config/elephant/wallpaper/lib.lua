@@ -9,7 +9,7 @@
 --     Settings → wallpaperSettings → wallpaperChoice · then every painting.
 --   omarchyBackgroundSelector (omarchy's Style → Background) = the home list + the
 --     current theme's own backgrounds.
--- Painting rows: Enter applies it with its fit, Ctrl+F stars it, Ctrl+O opens wallpaperFits
+-- Painting rows: Enter applies it with its fit, Ctrl+C copies it, Ctrl+F stars it, Ctrl+O opens wallpaperFits
 -- (Enter applies a fit and stays). Keys: walker config.toml [providers.actions].
 
 local M = {}
@@ -118,12 +118,13 @@ function M.painting(r)
   local src = M.sh(r.source)
   return image({ Text = (r.marker or "") .. r.title, Subtext = r.byline, Value = tagged("p", r.source), Icon = r.tile,
                  SubMenu = "wallpaperFits",
-                 Actions = { activate = CLI .. " --set auto " .. src, favorite = CLI .. " --fav " .. src } }, r.preview)
+                 Actions = { activate = CLI .. " --set auto " .. src, favorite = CLI .. " --fav " .. src,
+                             share = CLI .. " --share " .. src } }, r.preview)
 end
 
 local function collection(c)
-  return image({ Text = c.name, Subtext = c.meta, Value = tagged("c", c.spec), SubMenu = "wallpaperCollection" },
-               c.image)
+  return image({ Text = c.name, Subtext = c.meta, Value = tagged("c", c.spec), SubMenu = "wallpaperCollection",
+                 Icon = c.image }, c.preview)
 end
 
 local function add_all(entries, items, row)
@@ -146,7 +147,8 @@ function M.home_entries(query)
   for _, r in ipairs(rows) do fav, cur = fav or (r.favourite and r), cur or (r.current and r) end
   local entries = {}
   local function shortcut(text, sub, value, menu, r)
-    table.insert(entries, image({ Text = text, Subtext = sub, Value = value, SubMenu = menu }, r and r.tile))
+    table.insert(entries, image({ Text = text, Subtext = sub, Value = value, SubMenu = menu,
+                                  Icon = r and r.tile }, r and r.preview))
   end
   if (d.favorites or 0) > 0 then
     shortcut("★  Favourites", count(d.favorites, "painting") .. "  ·  Ctrl+F on any painting",
@@ -170,7 +172,7 @@ function M.browse_entries(query)
   end
   return add_all({}, M.query("kinds"), function(k)
     return image({ Text = k.label, Subtext = k.meta .. "  ·  " .. (k.names or ""), Value = k.key,
-                   SubMenu = "wallpaperFacet" }, k.image)
+                   SubMenu = "wallpaperFacet", Icon = k.image }, k.preview)
   end)
 end
 
@@ -196,7 +198,7 @@ function M.fit_entries()
   local source = M.fresh(FITS_PARENTS, "p")
   local fits = source ~= "" and M.query("fits", source) or nil
   return add_all({}, fits, function(f)
-    return image({ Text = f.label .. (f.selected and "  ✓" or ""), Subtext = f.note, Value = f.key,
+    return image({ Text = f.label .. (f.selected and "  ✓" or ""), Subtext = f.note, Value = f.key, Icon = f.tile,
                    Actions = { activate = CLI .. " --set " .. f.key .. " " .. M.sh(source) } }, f.preview)
   end)
 end
@@ -264,6 +266,9 @@ function M.settings_entries()
       CLI .. " --cycle spread")
   add("󰏘  Theme accent: " .. onoff(s.accent), "window borders take a colour from the wallpaper (off restores the theme's)",
       CLI .. " --cycle accent")
+  local sharpness = (s.settings or {}).view_scale or "auto"
+  add("Preview sharpness: " .. (sharpness == "auto" and "Auto (2× on 4K)" or sharpness .. "×"),
+      "thumbnail and preview scale  ·  Enter: choose", nil, "view_scale")
   add("󰒭  Next painting now", "what auto-cycle would show next, with the modes above", CLI .. " --random")
   add("󰑓  Refresh library", "new paintings in ~/Pictures/wallpapers/originals are added automatically; this checks now",
       "systemctl --user start --no-block wallpaper-crop.service")
@@ -281,6 +286,13 @@ function M.choice_entries()
                 { "all", "Whole library", "every painting" } }
     current = mode.pool or "favorites"
     cmd = function(v) return CLI .. " --cycle pool=" .. v .. " >/dev/null && " .. CLI .. " --random" end
+  elseif key == "view_scale" then
+    options = { { "auto", "Auto (2× on 4K)", "follow the focused display" },
+                { "1", "1×", "one pixel per logical pixel" },
+                { "2", "2×", "two pixels per logical pixel" },
+                { "3", "3×", "three pixels per logical pixel" } }
+    current = tostring((mode.settings or {}).view_scale or "auto")
+    cmd = function(v) return CLI .. " --setting view_scale=" .. v end
   elseif key == "interval" then
     for _, i in ipairs(INTERVALS) do
       table.insert(options, { i[1], i[2], "auto-cycle shows a new painting every " .. i[2] })

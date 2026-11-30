@@ -38,7 +38,7 @@ additional_theme_location  = "~/.local/share/omarchy/default/walker/themes/"
 "archlinuxpkgs"      = { input = " Arch package…",      list = "" }
 # Wallpaper picker (elephant menus wallpaper_*.lua, ~/.config/elephant/wallpaper/lib.lua;
 # keys in [providers.actions] below). Key hints show in the bar below.
-"menus:wallpaperHome" = { input = " Search paintings, artists, moods… or describe a scene  ·  Enter: apply  ·  Ctrl+O: fits", list = "Nothing matches" }
+"menus:wallpaperHome" = { input = " Search paintings, artists, moods… or describe a scene  ·  Enter: apply  ·  Ctrl+O: fits  ·  Ctrl+C: copy", list = "Nothing matches" }
 "menus:omarchyBackgroundSelector" = { input = " Search paintings, artists, moods… or describe a scene", list = "Nothing matches" }
 "menus:wallpaperCollection" = { input = " Search these paintings…", list = "No paintings here yet" }
 "menus:wallpaperBrowse" = { input = " Search movements, artists, subjects, moods…", list = "No matching collection" }
@@ -101,18 +101,21 @@ provider = "clipboard"
 "menus:wallpaperHome" = [
   { action = "activate", label = "apply", default = true, bind = "Return", after = "Close" },
   { action = "menus:open", label = "open", bind = "Return", after = "Nothing" },
+  { action = "share", label = "copy", bind = "ctrl c", after = "Nothing" },
   { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
   { action = "menus:open", label = "fits", bind = "ctrl o", after = "Nothing" },
 ]
 "menus:wallpaperCollection" = [
   { action = "activate", label = "apply", default = true, bind = "Return", after = "Close" },
   { action = "menus:open", label = "open", bind = "Return", after = "Nothing" },
+  { action = "share", label = "copy", bind = "ctrl c", after = "Nothing" },
   { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
   { action = "menus:open", label = "fits", bind = "ctrl o", after = "Nothing" },
 ]
 "menus:omarchyBackgroundSelector" = [
   { action = "activate", label = "apply", default = true, bind = "Return", after = "Close" },
   { action = "menus:open", label = "open", bind = "Return", after = "Nothing" },
+  { action = "share", label = "copy", bind = "ctrl c", after = "Nothing" },
   { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
   { action = "menus:open", label = "fits", bind = "ctrl o", after = "Nothing" },
 ]

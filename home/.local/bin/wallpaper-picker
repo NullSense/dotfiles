@@ -12,5 +12,7 @@ curl -sf --max-time 60 -H 'content-type: application/json' \
   -d "{\"query\":\"warm up\",\"vectors\":\"$HOME/Pictures/wallpapers/embeddings.npz\",\"top_k\":1}" \
   http://127.0.0.1:9292/upstream/wallpaper-vision/v1/rank >/dev/null 2>&1 &
 
+wallpaper-crop --refresh-displays || exit $?
+
 exec omarchy-launch-walker -m menus:wallpaperHome -t wallpaper \
   --width 1800 --minheight 720 --maxheight 720 "$@"

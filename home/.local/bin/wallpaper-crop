@@ -2,41 +2,16 @@
 # /// script
 # requires-python = ">=3.12,<3.13"
 # dependencies = [
-#   "torch==2.9.*",
-#   "torchvision==0.24.*",
 #   "numpy",
-#   "scipy",
 #   "pillow",
-#   "boltons",
-#   "einops",
-#   "ftfy",
-#   "regex",
-#   "tqdm",
-#   "rapidocr==3.*",
-#   "transformers==4.57.*",
-#   "opencv-python-headless",
-#   "onnxruntime",
-#   "deepgaze-pytorch @ git+https://github.com/matthias-k/DeepGaze@c7db17e2d1d7ea6468ffdee2cfaddf141095dcff",
-#   "clip @ git+https://github.com/openai/CLIP@d05afc436d78f1c48dc0dbf8e5980a9d471f35f6",
 # ]
-#
-# [[tool.uv.index]]
-# name = "pytorch-cu128"
-# url = "https://download.pytorch.org/whl/cu128"
-# explicit = true
-#
-# [tool.uv.sources]
-# torch = { index = "pytorch-cu128" }
-# torchvision = { index = "pytorch-cu128" }
 # ///
 """Build a 16:9 wallpaper library from paintings with content-aware crops.
 
 Each painting gets a few 16:9 variants. The cropped ones place their window
 where a human viewer would look: DeepGaze MSDB's predicted fixation density
 (CLIP + DINOv2 saliency model), with a uniform center bias so the painting's
-content, not screen-center habit, decides. The painter's signature is removed
-from that density first (text detector, only small boxes at the border):
-eyes go to text, wallpapers don't need it.
+content, not screen-center habit, decides.
 
   score(window) = fixation mass kept
                   - mass in a thin band along each crop edge inside the painting
@@ -52,6 +27,7 @@ Library (OUT defaults to ~/Pictures/wallpapers):
   OUT/.variants/crops/…/<variant>.jpg     other variants, rendered on first --set
   OUT/.thumbs/crops/…/<variant>.jpg       2560x1440 previews for the wallpaper picker
   OUT/index.tsv                           metadata + crop boxes read by the picker
+  OUT/embeddings.npz                      Clipstral image embedding per painting (see Embeddings)
 A source is reprocessed only when its size/mtime changes. Directories starting
 with "_" or "." (e.g. harpe/_upscaled) are skipped.
 
@@ -60,8 +36,16 @@ with "_" or "." (e.g. harpe/_upscaled) are skipped.
   wallpaper-crop --random [favorites]     # apply a random painting
   wallpaper-crop --fav SOURCE             # toggle favorite
 Favorites and recently applied paintings live in ~/.local/state/wallpaper/.
-WALLPAPER_CROP_DEVICE=cpu runs the models on the CPU (keeps the GPU free).
   wallpaper-crop --preview DIR SRC...     # debug overlays: heatmap + variant boxes
+
+The models run in the local model stack, not in this process: DeepGaze MSDB and
+Clipstral are served by llama-swap's `wallpaper-vision` entry
+(~/bin/llm-servers/wallpaper-vision). Clipstral is reached through the litellm
+gateway as the `clipstral` embedding model (WALLPAPER_VISION_GATEWAY, default
+http://127.0.0.1:4000; key from $LLM_API_KEY, the unit's `litellm-key` credential,
+or ~/.config/credstore.encrypted/wallpaper-litellm-key.cred); saliency through
+llama-swap's /upstream/wallpaper-vision/v1/saliency (WALLPAPER_VISION_SWAP, default
+http://127.0.0.1:9292).
 """
 from __future__ import annotations
 
@@ -195,49 +179,151 @@ def split_styles(styles: list[str]) -> tuple[list[str], list[str]]:
 STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "wallpaper"
 
 
-def device() -> str:
-    """WALLPAPER_CROP_DEVICE=cpu keeps the GPU free (e.g. while gaming)."""
-    import torch
-    want = os.environ.get("WALLPAPER_CROP_DEVICE", "")
-    return want or ("cuda" if torch.cuda.is_available() else "cpu")
+# ── served models ───────────────────────────────────────────────────────────
+# Both models live in the local model stack (llama-swap entry `wallpaper-vision`);
+# this process only does HTTP and numpy. Clipstral goes through the litellm gateway
+# as the `clipstral` embedding model (keyed, traced). Saliency is not an OpenAI route
+# and litellm 1.110 can't pass it through for a non-admin key (auth:false pass-throughs
+# answer 401, auth:true ones need the enterprise-only `allowed_passthrough_routes`),
+# so it goes to llama-swap's per-model path directly, loopback only.
+GATEWAY = os.environ.get("WALLPAPER_VISION_GATEWAY", "http://127.0.0.1:4000").rstrip("/")
+SWAP = os.environ.get("WALLPAPER_VISION_SWAP", "http://127.0.0.1:9292").rstrip("/")
+EMBED_MODEL = "clipstral"
+SALIENCY_PATH = "/upstream/wallpaper-vision/v1/saliency"
+KEY_CRED = HOME / ".config/credstore.encrypted/wallpaper-litellm-key.cred"
+
+
+class VisionError(RuntimeError):
+    pass
+
+
+def gateway_key() -> str:
+    """$LLM_API_KEY, else the unit's `litellm-key` credential, else decrypt the
+    stored one (works in a login session). Empty = no auth (llama-swap direct)."""
+    if os.environ.get("LLM_API_KEY"):
+        return os.environ["LLM_API_KEY"]
+    cred = Path(os.environ.get("CREDENTIALS_DIRECTORY", "/nonexistent")) / "litellm-key"
+    if cred.is_file():
+        return cred.read_text().strip()
+    if KEY_CRED.is_file():
+        r = subprocess.run(["systemd-creds", "--user", "--name=litellm-key", "decrypt", str(KEY_CRED), "-"],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            return r.stdout.strip()
+    return ""
+
+
+def png_uri(img: Image.Image) -> str:
+    """Lossless, so the server analyses exactly these pixels."""
+    import base64
+    import io
+    buf = io.BytesIO()
+    img.save(buf, "PNG", compress_level=1)
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+class Vision:
+    def __init__(self) -> None:
+        # Redaction keeps the base64 images out of litellm's traces (Langfuse/otel).
+        self.headers = {"Content-Type": "application/json", "x-litellm-enable-message-redaction": "true"}
+        if key := gateway_key():
+            self.headers["Authorization"] = f"Bearer {key}"
+
+    def post(self, path: str, body: dict, timeout: float = 600, base: str = "") -> dict:
+        """POST to the litellm gateway, or (base=SWAP) straight to llama-swap without the key."""
+        import urllib.error
+        import urllib.request
+        base = base or GATEWAY
+        headers = self.headers if base == GATEWAY else {"Content-Type": "application/json"}
+        req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read()[:400].decode(errors="replace")
+            raise VisionError(f"{base}{path}: HTTP {exc.code}: {detail}") from None
+        except (urllib.error.URLError, OSError) as exc:
+            raise VisionError(
+                f"model gateway unreachable at {base} ({exc}); the vision models are served by "
+                "llama-swap's `wallpaper-vision` behind litellm: systemctl --user status litellm llama-swap"
+            ) from None
+
+    def embed(self, inputs: list[str]) -> np.ndarray:
+        """L2-normalised Clipstral vectors (N×1024 float32); image inputs are data URIs."""
+        import base64
+        r = self.post("/v1/embeddings", {"model": EMBED_MODEL, "input": inputs})
+        rows = sorted(r["data"], key=lambda d: d["index"])
+        return np.stack([np.frombuffer(base64.b64decode(d["embedding"]), "<f4") if isinstance(d["embedding"], str)
+                         else np.asarray(d["embedding"], dtype=np.float32) for d in rows])
 
 
 # Subject/mood tagger: Mistral Multimodal Embed ("Clipstral", 1.24B, Apache-2.0).
 # Benchmarked 2026-11-30 against CLIP RN50x64, EmbeddingGemma 2 and Nemotron 3.5
 # on 206 paintings (museum "depicts" terms as subject ground truth, blind mood
-# judging): subject mAP 0.27 → 0.35 over CLIP, best mood score, 26 ms/image,
-# 2.6 GB VRAM in process. Same prompt and library-relative labelling as before.
-CLIPSTRAL_REPO = "mistralai/Mistral-Multimodal-Embed-1B"
-CLIPSTRAL_REV = "4d0e936674cff0439f1727058fcf98fc15066090"  # 2026-11-30 release
+# judging): subject mAP 0.27 → 0.35 over CLIP, best mood score.
+CLIPSTRAL_REV = "4d0e936674cff0439f1727058fcf98fc15066090"  # pinned by the server
 TAGGER_ID = f"clipstral@{CLIPSTRAL_REV[:12]}"  # stored with the tags; a change re-tags all
 
 
 class Tagger:
-    """Similarity of a painting to every subject/mood prompt (native aspect
-    ratio, long side 448 — the checkpoint default). Labels are assigned
+    """Similarity of a painting to every subject/mood prompt. The server resizes
+    to the checkpoint default (native aspect, long side 448). Labels are assigned
     library-relative in `label_library`."""
 
-    def __init__(self) -> None:
-        import torch
-        from transformers import AutoImageProcessor, AutoModel, AutoTokenizer
-        self.torch, self.device = torch, device()
-        self.dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
-        kw = dict(revision=CLIPSTRAL_REV, trust_remote_code=True)
-        self.model = AutoModel.from_pretrained(CLIPSTRAL_REPO, dtype=self.dtype, **kw).eval().to(self.device)
-        self.processor = AutoImageProcessor.from_pretrained(CLIPSTRAL_REPO, **kw)
-        tok = AutoTokenizer.from_pretrained(CLIPSTRAL_REPO, **kw)
+    def __init__(self, vision: Vision) -> None:
         vocab = {**SUBJECTS, **MOODS}
-        t = tok([f"a painting of {p}" for p in vocab.values()], padding=True, return_tensors="pt")
-        with torch.inference_mode():  # outputs are L2-normalised
-            self.text = self.model.get_text_features(t.input_ids.to(self.device), t.attention_mask.to(self.device))
-        self.labels = list(vocab)
+        self.vision, self.labels = vision, list(vocab)
+        self.text = vision.embed([f"a painting of {p}" for p in vocab.values()])  # one padded batch
 
-    def similarities(self, img: Image.Image) -> dict[str, float]:
-        pv = [p.to(self.device, self.dtype) for p in self.processor([img.convert("RGB")])["pixel_values"]]
-        with self.torch.inference_mode():
-            f = self.model.get_image_features(pv)
-            sims = (f @ self.text.T)[0].float().cpu().numpy()
-        return {label: round(float(v), 4) for label, v in zip(self.labels, sims)}
+    def embed(self, img: Image.Image) -> np.ndarray:
+        return self.vision.embed([png_uri(img.convert("RGB"))])[0]
+
+    def similarities(self, emb: np.ndarray) -> dict[str, float]:
+        return {label: round(float(v), 4) for label, v in zip(self.labels, self.text @ emb)}
+
+
+class Embeddings:
+    """OUT/embeddings.npz — each painting's Clipstral image embedding, for reuse
+    (similar paintings, clustering, dedup) without recomputing:
+      source  (N,) str      index.tsv `source` (absolute path of the original)
+      stamp   (N,) str      index.tsv `stamp` when embedded; a mismatch re-embeds
+      vector  (N, 1024) float16, L2-normalised (the 448-px image the tagger saw)
+      model   ()  str       TAGGER_ID; a different model invalidates the file
+    Rows follow the index: added on build, dropped when the source leaves."""
+
+    def __init__(self, path: Path) -> None:
+        self.path, self.rows, self.dirty = path, {}, False
+        if path.exists():
+            with np.load(path) as z:
+                if str(z["model"]) == TAGGER_ID:
+                    self.rows = {s: (t, v) for s, t, v in zip(z["source"].tolist(), z["stamp"].tolist(), z["vector"])}
+                else:
+                    self.dirty = True
+
+    def get(self, source: str, stamp: str) -> np.ndarray | None:
+        row = self.rows.get(source)
+        return row[1] if row and row[0] == stamp else None
+
+    def put(self, source: str, stamp: str, vec: np.ndarray) -> None:
+        self.rows[source] = (stamp, vec.astype(np.float16))
+        self.dirty = True
+
+    def retain(self, sources) -> None:
+        keep = set(sources)
+        for s in [s for s in self.rows if s not in keep]:
+            del self.rows[s]
+            self.dirty = True
+
+    def save(self) -> None:
+        if not self.dirty:
+            return
+        src = sorted(self.rows)
+        tmp = self.path.with_name(self.path.stem + ".tmp.npz")
+        np.savez(tmp, source=np.array(src, dtype=str), stamp=np.array([self.rows[s][0] for s in src], dtype=str),
+                 vector=np.stack([self.rows[s][1] for s in src]) if src else np.zeros((0, 1024), np.float16),
+                 model=np.array(TAGGER_ID))
+        os.replace(tmp, self.path)
+        self.dirty = False
 
 
 def colour_stats(img: Image.Image) -> dict[str, float]:
@@ -385,73 +471,22 @@ class Movements:
 # ── saliency ──────────────────────────────────────────────────────────────────
 
 class Saliency:
-    def __init__(self) -> None:
-        import torch
-        import deepgaze_pytorch
+    """DeepGaze MSDB, served (POST /v1/saliency; see ~/bin/llm-servers/wallpaper-vision.py)."""
 
-        self.torch = torch
-        self.device = device()
-        self.model = deepgaze_pytorch.DeepGazeMSDB(pretrained=True).to(self.device).eval()
+    def __init__(self, vision: Vision) -> None:
+        self.vision = vision
 
     def density(self, img: Image.Image, window_width_px: float) -> np.ndarray:
         """Fixation probability per pixel of `img` (sums to 1)."""
-        torch = self.torch
-        arr = np.asarray(img.convert("RGB"), dtype=np.float32)
-        h, w = arr.shape[:2]
-        centerbias = np.full((h, w), -np.log(h * w), dtype=np.float32)  # uniform
-        image_t = torch.from_numpy(arr.transpose(2, 0, 1)).unsqueeze(0).to(self.device)
-        cb_t = torch.from_numpy(centerbias).unsqueeze(0).to(self.device)
-        with torch.inference_mode():
-            log_density = self.model(
-                image_t, cb_t, pixel_per_dva=window_width_px / SCREEN_WIDTH_DEG, dataset=None
-            )
-        p = np.exp(log_density.squeeze().float().cpu().numpy().astype(np.float64))
+        import base64
+        r = self.vision.post(SALIENCY_PATH, {"image": png_uri(img.convert("RGB")),
+                                             "window_width_px": window_width_px,
+                                             "screen_width_deg": SCREEN_WIDTH_DEG},
+                             base=SWAP)
+        dt = {"float32": "<f4", "float16": "<f2"}[r["dtype"]]
+        log_density = np.frombuffer(base64.b64decode(r["log_density"]), dt).reshape(r["shape"])
+        p = np.exp(log_density.astype(np.float64))
         return p / p.sum()
-
-
-class Signatures:
-    """Painter signatures: text that draws the eye but no one wants on a wallpaper.
-
-    A text detector also fires on figure groups, so only small detections hugging
-    the painting's border count (where signatures sit). Boxes are fractions of
-    the image: (x0, y0, x1, y1).
-    """
-    MAX_AREA = 0.02
-    BORDER = 0.12
-    DETECT_LONG_EDGE = 2048
-
-    def __init__(self) -> None:
-        from rapidocr import RapidOCR
-        self.engine = RapidOCR()
-
-    def find(self, img: Image.Image) -> list[tuple[float, float, float, float]]:
-        s = min(1.0, self.DETECT_LONG_EDGE / max(img.size))
-        small = img.resize((round(img.width * s), round(img.height * s))) if s < 1 else img
-        res = self.engine(np.asarray(small)[:, :, ::-1], use_det=True, use_cls=False, use_rec=False)
-        out = []
-        for quad in [] if res.boxes is None else res.boxes:
-            xs, ys = quad[:, 0] / small.width, quad[:, 1] / small.height
-            x0, x1, y0, y1 = xs.min(), xs.max(), ys.min(), ys.max()
-            if (x1 - x0) * (y1 - y0) <= self.MAX_AREA and min(x0, y0, 1 - x1, 1 - y1) <= self.BORDER:
-                out.append((float(x0), float(y0), float(x1), float(y1)))
-        return out
-
-
-def suppress(p: np.ndarray, boxes, halo: float = 0.06) -> np.ndarray:
-    """Zero fixation density around boxes; renormalize.
-
-    DeepGaze spreads a text hotspot well past the glyphs, so the mask is the box
-    plus half its size plus `halo` of the image on every side.
-    """
-    if not boxes:
-        return p
-    h, w = p.shape
-    p = p.copy()
-    for x0, y0, x1, y1 in boxes:
-        px, py = (x1 - x0) / 2 + halo, (y1 - y0) / 2 + halo
-        p[max(0, int((y0 - py) * h)): int(np.ceil((y1 + py) * h)),
-          max(0, int((x0 - px) * w)): int(np.ceil((x1 + px) * w))] = 0
-    return p / p.sum()
 
 
 # ── crop search ───────────────────────────────────────────────────────────────
@@ -494,7 +529,7 @@ def best_window(p: np.ndarray, ww: int, wh: int) -> tuple[int, int, float, float
     return int(x), int(y), float(kept[y, x]), float(kept[round(cy), round(cx)])
 
 
-def plan_variants(src: Image.Image, sal: Saliency, sig: Signatures) -> tuple[dict, np.ndarray | None]:
+def plan_variants(src: Image.Image, sal: Saliency) -> tuple[dict, np.ndarray | None]:
     """Crop boxes (source pixels) and kept fixation mass for every variant."""
     sw, sh = src.size
     mw, mh = max_window(sw, sh)
@@ -507,7 +542,7 @@ def plan_variants(src: Image.Image, sal: Saliency, sig: Signatures) -> tuple[dic
     aw, ah = max(1, round(sw * scale)), max(1, round(sh * scale))
     small = src.resize((aw, ah), Image.Resampling.LANCZOS)
     aww, awh = max_window(aw, ah)
-    p = suppress(sal.density(small, aww), sig.find(src))
+    p = sal.density(small, aww)
 
     out = {}
     kept_center = None
@@ -677,13 +712,31 @@ def refresh_thumbs(out: Path, index: dict[str, "Entry"], size: tuple[int, int]) 
     return len(index)
 
 
+# Paintings processed concurrently. The GPU work is serialised in the model server;
+# the rest (decoding huge scans, LANCZOS resizes, JPEG encoding) is PIL, which
+# releases the GIL, so threads overlap it with the next painting's saliency.
+JOBS = max(1, int(os.environ.get("WALLPAPER_CROP_JOBS", "3")))
+
+
+def pmap(fn, items):
+    """fn over items on JOBS threads, results in order; the first error cancels the rest."""
+    from concurrent.futures import ThreadPoolExecutor
+    pool = ThreadPoolExecutor(JOBS)
+    futures = [pool.submit(fn, it) for it in items]
+    try:
+        for fut in futures:
+            yield fut.result()
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
 def build(args) -> int:
     size = tuple(int(v) for v in args.size.lower().split("x"))
     roots = [p.expanduser().resolve() for p in (args.sources or DEFAULT_SOURCES) if p.exists()]
     index_path = args.out / "index.tsv"
     index = {} if args.preview else load_index(index_path)
-    sal = sig = None
     seen: set[str] = set()
+    todo = []
     changed = 0
 
     for root, f in iter_sources(roots):
@@ -706,16 +759,17 @@ def build(args) -> int:
                 old.artist, old.title, old.year, old.meta = meta
                 changed += 1
             continue
+        todo.append((root, f, key, rel, stamp, enhanced))
 
+    def process(job) -> Entry | None:
+        root, f, key, rel, stamp, enhanced = job
         src = ImageOps.exif_transpose(Image.open(enhanced or f)).convert("RGB")
-        if sal is None and not is_16_9(*src.size):
-            sal, sig = Saliency(), Signatures()
-        plan, p = plan_variants(src, sal, sig)
+        plan, p = plan_variants(src, sal)
         kept, kc = plan["smart"]["kept"], plan["center"]["kept"]
         print(f"kept {kept:6.1%} (center {kc:6.1%}, {kept - kc:+.1%})  {rel}", flush=True)
         if args.preview:
             write_preview(src, plan, p, args.preview / rel)
-            continue
+            return None
 
         for kind in (".thumbs", ".variants"):
             shutil.rmtree(stem_dir(args.out, kind, rel), ignore_errors=True)
@@ -726,23 +780,22 @@ def build(args) -> int:
         write_thumbs(src, plan, args.out, rel, size)
 
         artist, title, year, meta = describe(root, f)
-        index[key] = Entry(rel, artist, title, year, src.width, src.height,
-                           json.dumps(plan, separators=(",", ":")), key, stamp, meta=meta,
-                           pixels=str(enhanced) if enhanced else "")
-        changed += 1
-        if changed % 10 == 0:  # an interrupted build keeps its progress
-            save_index(index_path, index)
+        return Entry(rel, artist, title, year, src.width, src.height,
+                     json.dumps(plan, separators=(",", ":")), key, stamp, meta=meta,
+                     pixels=str(enhanced) if enhanced else "")
+
+    sal = Saliency(Vision()) if todo else None
+    for entry in pmap(process, todo):
+        if entry is not None:
+            index[entry.source] = entry
+            changed += 1
+            if changed % 10 == 0:  # an interrupted build keeps its progress
+                save_index(index_path, index)
 
     if args.preview:
         return 0
-    changed += enrich(args.out, index)
-    # Drop entries (and their generated files) whose source left a scanned root.
-    for key in [k for k in index if k not in seen and any(k.startswith(str(r) + "/") for r in roots)]:
-        e = index.pop(key)
-        (args.out / e.path).unlink(missing_ok=True)
-        for kind in (".thumbs", ".variants"):
-            shutil.rmtree(stem_dir(args.out, kind, e.path), ignore_errors=True)
-        changed += 1
+    changed += drop_departed(args.out, index, seen, roots)
+    changed += enrich(args.out, index)  # after the drop: tag z-scores are library-relative
     if changed or not index_path.exists():
         args.out.mkdir(parents=True, exist_ok=True)
         save_index(index_path, index)
@@ -752,10 +805,27 @@ def build(args) -> int:
     return 0
 
 
+def drop_departed(out: Path, index: dict[str, Entry], seen: set[str], roots: list[Path]) -> int:
+    """Drop entries whose source left a scanned root, and their generated files —
+    unless a live entry now owns the same files: a source replaced under another
+    extension (Title.jpg → Title.png) keeps the crop path crops/…/Title.jpg."""
+    gone = [k for k in index if k not in seen and any(k.startswith(str(r) + "/") for r in roots)]
+    for key in gone:
+        e = index.pop(key)
+        if any(o.path == e.path for o in index.values()):
+            continue
+        (out / e.path).unlink(missing_ok=True)
+        for kind in (".thumbs", ".variants"):
+            shutil.rmtree(stem_dir(out, kind, e.path), ignore_errors=True)
+    return len(gone)
+
+
 def enrich(out: Path, index: dict[str, Entry]) -> int:
-    """Fill discovery metadata (tags, palette, movement) where missing."""
+    """Fill discovery metadata (tags, palette, movement) where missing, and keep
+    OUT/embeddings.npz in step with the index (same Clipstral pass as the tags)."""
     movements = Movements(out / "artists.json")
-    tagger = None
+    store = Embeddings(out / "embeddings.npz")
+    todo: list[tuple[Entry, bool]] = []
     n = 0
     for e in index.values():
         styles = json.loads(e.meta).get("styles", []) if e.meta else []
@@ -768,18 +838,29 @@ def enrich(out: Path, index: dict[str, Entry]) -> int:
         if (e.movement, e.genre) != (mv, gn):
             e.movement, e.genre = mv, gn
             n += 1
-        if e.tags and json.loads(e.tags).get("model") == TAGGER_ID:
-            continue
-        tagger = tagger or Tagger()
+        tagged = bool(e.tags) and json.loads(e.tags).get("model") == TAGGER_ID
+        if not (tagged and store.get(e.source, e.stamp) is not None):
+            todo.append((e, tagged))
+
+    def embed(job):
+        e, tagged = job
         src = ImageOps.exif_transpose(Image.open(e.source)).convert("RGB")
         src.thumbnail((1024, 1024))
-        e.tags = json.dumps({"model": TAGGER_ID, "clip": tagger.similarities(src),
-                             "stats": colour_stats(src)}, separators=(",", ":"))
-        n += 1
+        return tagger.embed(src), (None if tagged else colour_stats(src))
+
+    tagger = Tagger(Vision()) if todo else None
+    for (e, tagged), (vec, stats) in zip(todo, pmap(embed, todo)):
+        store.put(e.source, e.stamp, vec)
+        if not tagged:  # an embedding backfill leaves current tags alone
+            e.tags = json.dumps({"model": TAGGER_ID, "clip": tagger.similarities(vec),
+                                 "stats": stats}, separators=(",", ":"))
+            n += 1
     before = {k: e.tags for k, e in index.items()}
     label_library(index)
     n += sum(before[k] != e.tags for k, e in index.items())
     movements.save()
+    store.retain(e.source for e in index.values())
+    store.save()
     return n
 
 

@@ -8,7 +8,7 @@ FixedOrder = true
 
 local W = dofile(os.getenv("HOME") .. "/.config/elephant/wallpaper/lib.lua")
 
-function GetEntries()
+function GetEntries(query)
   local which = lastMenuValue("wallpaperHome") or "all"
   local rows = W.read_index()
   if which == "favorites" or which == "recent" then
@@ -24,5 +24,5 @@ function GetEntries()
       end
     end
   end
-  return W.painting_entries(rows, "wallpaperListFit", "wallpaperList")
+  return W.painting_entries(rows, "wallpaperListFit", "wallpaperList", query)
 end

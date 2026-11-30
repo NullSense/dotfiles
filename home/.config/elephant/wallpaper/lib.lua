@@ -208,6 +208,148 @@ local function keywords(r)
   return k
 end
 
+-- ── search ──────────────────────────────────────────────────────────────────
+-- Elephant matches the whole query as one fzf pattern against each field
+-- separately, so "moonlit turner" (words in different fields) or a typo finds
+-- nothing. Painting lists rank here instead: every query word must match some
+-- field, as a whole word / prefix (strong), a fzy subsequence (medium) or
+-- within 1–2 typos (weak), weighted by field. Matches get a keyword equal to
+-- the query, padded with leading spaces by relevance tier, which elephant
+-- always matches (each leading space lowers its score by 2), so it keeps our
+-- set and roughly our order; titles matching the query outright still score
+-- highest on their own text.
+local fzy = dofile(M.home .. "/.config/elephant/wallpaper/fzy_lua.lua")
+
+local function tokens(s)
+  local out = {}
+  for w in s:lower():gmatch("[^%s%p]+") do
+    table.insert(out, w)
+  end
+  return out
+end
+
+-- Optimal string alignment distance (Damerau–Levenshtein without repeated
+-- edits), bytewise, giving up once it exceeds `maxd`.
+local function osa(a, b, maxd)
+  local la, lb = #a, #b
+  if math.abs(la - lb) > maxd then
+    return maxd + 1
+  end
+  local prev2, prev, cur = {}, {}, {}
+  for j = 0, lb do
+    prev[j] = j
+  end
+  for i = 1, la do
+    cur = { [0] = i }
+    local rowmin = i
+    for j = 1, lb do
+      local cost = (a:byte(i) == b:byte(j)) and 0 or 1
+      local v = math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+      if i > 1 and j > 1 and a:byte(i) == b:byte(j - 1) and a:byte(i - 1) == b:byte(j) then
+        v = math.min(v, prev2[j - 2] + 1)
+      end
+      cur[j] = v
+      rowmin = math.min(rowmin, v)
+    end
+    if rowmin > maxd then
+      return maxd + 1
+    end
+    prev2, prev = prev, cur
+  end
+  return prev[lb]
+end
+
+-- Searchable fields of a painting with weights.
+local function fields(r)
+  local f = {
+    { r.title, 3 }, { r.artist ~= "" and r.artist or "my backgrounds", 3 },
+    { r.year, 2 }, { M.era(r), 1 }, { r.info.museum, 1 },
+  }
+  for _, group in ipairs({ r.movements, r.genres, r.tag.subject or {}, r.tag.mood or {}, r.tag.palette or {} }) do
+    for _, v in ipairs(group) do
+      table.insert(f, { v, 2 })
+    end
+  end
+  for _, group in ipairs({ r.info.styles or {}, r.info.keywords or {} }) do
+    for _, v in ipairs(group) do
+      table.insert(f, { v, 1 })
+    end
+  end
+  return f
+end
+
+-- How well one query word matches one field: 3 word/prefix, 2 inside a word,
+-- 1.5 fzy subsequence of a word, 0.8 typo; 0 none.
+local function word_score(t, text)
+  text = (text or ""):lower()
+  if text == "" then
+    return 0
+  end
+  local at = text:find(t, 1, true)
+  if at then
+    local before = at == 1 and " " or text:sub(at - 1, at - 1)
+    return before:match("[%s%p]") and 3 or 2
+  end
+  local best = 0
+  local maxd = #t >= 8 and 2 or 1
+  for _, w in ipairs(tokens(text)) do
+    if #t >= 3 and fzy.has_match(t, w) and fzy.score(t, w) > 0.6 * #t then
+      best = math.max(best, 1.5)
+    elseif #t >= 4 and (osa(t, w, maxd) <= maxd or (#w > #t and osa(t, w:sub(1, #t), maxd) <= maxd)) then
+      best = math.max(best, 0.8)
+    end
+  end
+  return best
+end
+
+-- nil when some query word matches nothing; else (score, tier 0..2).
+function M.match(query_words, r)
+  local total, tier = 0, 0
+  local fs = fields(r)
+  for _, t in ipairs(query_words) do
+    local best = 0
+    for _, f in ipairs(fs) do
+      best = math.max(best, word_score(t, f[1]) * f[2])
+    end
+    if best == 0 then
+      return nil
+    end
+    total = total + best
+    -- weakest word decides the tier: 3/2 → 0, fzy → 1, typo → 2 (per weight)
+    local per = best >= 4 and 0 or (best >= 1.5 and 1 or 2)
+    tier = math.max(tier, per)
+  end
+  return total, tier
+end
+
+-- Filter + rank painting entries for a non-empty query (see block comment).
+function M.search(pairs_, query)
+  local words = tokens(query)
+  if #query < 2 or #words == 0 then
+    return nil -- let elephant's default fuzzy handle 1-char queries
+  end
+  local hits = {}
+  for _, p in ipairs(pairs_) do
+    local score, tier = M.match(words, p.row)
+    if score then
+      table.insert(hits, { e = p.entry, score = score, tier = tier, title = p.row.title })
+    end
+  end
+  table.sort(hits, function(a, b)
+    if a.tier ~= b.tier then return a.tier < b.tier end
+    if a.score ~= b.score then return a.score > b.score end
+    return a.title < b.title
+  end)
+  local out = {}
+  for i, h in ipairs(hits) do
+    -- tier and score half within the tier → 0..5 leading spaces
+    local half = (i > 1 and h.tier == hits[i - 1].tier and h.score < hits[1].score * 0.6) and 1 or 0
+    h.e.Keywords = { (" "):rep(h.tier * 2 + half) .. query }
+    table.insert(out, h.e)
+  end
+  return out
+end
+
 -- One painting row → elephant entry that opens `fit_menu` on Enter.
 function M.painting_entry(r, current, favs, fit_menu)
   local meta = {}
@@ -246,20 +388,28 @@ function M.painting_entry(r, current, favs, fit_menu)
     Preview = M.thumb(r),
     PreviewType = "file",
     SubMenu = fit_menu,
-    Actions = { favorite = "wallpaper-crop --fav " .. M.sh(r.source) .. " --notify" },
+    Actions = { favorite = "wallpaper-crop --fav " .. M.sh(r.source) },
   }
 end
 
-function M.painting_entries(rows, fit_menu, own_menu)
+function M.painting_entries(rows, fit_menu, own_menu, query)
   local current = M.current()
   local _, favs = M.read_list("favorites")
-  local entries, current_entry = {}, nil
+  local entries, current_entry, pairs_ = {}, nil, {}
   for _, r in ipairs(rows) do
     local e = M.painting_entry(r, current, favs, fit_menu)
     table.insert(entries, e)
+    table.insert(pairs_, { entry = e, row = r })
     if M.is_current(r, current) then
       current_entry = e
     end
+  end
+  if query and query ~= "" then
+    local found = M.search(pairs_, query)
+    if found then
+      return found
+    end
+    return entries
   end
   local rotated, ok = M.rotate(entries, own_menu and lastMenuValue(own_menu) or nil)
   if ok then

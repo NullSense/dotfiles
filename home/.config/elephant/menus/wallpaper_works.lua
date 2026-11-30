@@ -8,7 +8,7 @@ FixedOrder = true
 
 local W = dofile(os.getenv("HOME") .. "/.config/elephant/wallpaper/lib.lua")
 
-function GetEntries()
+function GetEntries(query)
   local kind = lastMenuValue("wallpaperHome") or ""
   local fkind, value = (lastMenuValue("wallpaperFacet") or ""):match("^([^\t]*)\t(.*)$")
   local f = W.facet(kind)
@@ -21,5 +21,5 @@ function GetEntries()
       table.insert(rows, r)
     end
   end
-  return W.painting_entries(rows, "wallpaperWorksFit", "wallpaperWorks")
+  return W.painting_entries(rows, "wallpaperWorksFit", "wallpaperWorks", query)
 end

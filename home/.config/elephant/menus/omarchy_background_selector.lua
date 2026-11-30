@@ -10,8 +10,8 @@ FixedOrder = true
 
 local W = dofile(os.getenv("HOME") .. "/.config/elephant/wallpaper/lib.lua")
 
-function GetEntries()
-  local entries = W.painting_entries(W.read_index(), "wallpaperVariants", "omarchyBackgroundSelector")
+function GetEntries(query)
+  local entries = W.painting_entries(W.read_index(), "wallpaperVariants", "omarchyBackgroundSelector", query)
   local current = W.current()
   local tf = io.open(W.home .. "/.config/omarchy/current/theme.name", "r")
   local theme = tf and tf:read("*l") or nil

@@ -46,6 +46,17 @@ wallpaper picker's painting cards and collection mosaics are built this way
 UI. Adds `serde_json` (already in the lock as a transitive dependency): build
 without `--locked`.
 
+## 0005: Esc follows the path taken; colour icons
+
+- Back (menus:parent, Escape) returns along walker's own navigation history to
+  the menu actually come from, onto the row left there. Elephant's `Parent` is
+  fixed per menu, so a menu opened from several places (a painting's card from
+  the home list, a collection or a colour) always went back to the same one;
+  it is now only the fallback when there is no history. Opening a submenu
+  always pushes (a menu may be visited again deeper down).
+- An item icon `color:#rrggbb` shows the item's image widget filled with that
+  colour (a CSS background on the real widget), for the picker's palette rows.
+
 ## Install
 
 Installed as `~/.local/bin/walker` (ahead of `/usr/bin/walker` from walker-bin

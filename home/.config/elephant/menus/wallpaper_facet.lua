@@ -11,5 +11,5 @@ SearchPriority = { "keywords" }
 local W = dofile(os.getenv("HOME") .. "/.config/elephant/wallpaper/lib.lua")
 
 function GetEntries(query)
-  return W.facet_entries(W.picked("wallpaperBrowse"), "wallpaperCollection", query)
+  return W.facet_entries(W.picked("wallpaperBrowse", "k"), "wallpaperCollection", query)
 end

@@ -7,33 +7,28 @@
 -- palette, movement, harpe sidecar metadata, nearest paintings) plus the
 -- favorites/recent/fits lists in ~/.local/state/wallpaper/.
 --
--- Picker (wallpaper-picker, SUPER+CTRL+SPACE): every screen is a grid of tiles
--- beside a big preview (walker theme "wallpaper", [columns] in its config.toml).
+-- Picker (wallpaper-picker, SUPER+CTRL+SPACE): every screen is a list of rows
+-- beside a big preview (walker theme "wallpaper").
 --
---   wallpaperHome ──┬─ painting ─Ctrl+O→ wallpaperDetails (fits + similar paintings)
---                   ├─ ★ Favourites / Recent / matching collection → wallpaperShelf ─→ wallpaperShelfDetails
---                   ├─ Browse → wallpaperBrowse (kinds: movements, artists, …; typing searches
---                   │    every collection) → wallpaperFacet (a kind's collections)
---                   │    → wallpaperCollection ─→ wallpaperCollectionDetails
---                   └─ Settings → wallpaperSettings → wallpaperChoice (cycle pool, interval)
+--   wallpaperHome: ★ Favourites, Recent → wallpaperCollection · Browse → wallpaperBrowse
+--     (kinds) → wallpaperFacet (a kind's collections) → wallpaperCollection ·
+--     Settings → wallpaperSettings → wallpaperChoice · then every painting.
+--   A painting (anywhere) → wallpaperCard: Set as wallpaper, its fits, its similar
+--     paintings (Enter re-focuses the card), its collections → wallpaperCollection,
+--     its palette colours → wallpaperColour (paintings sharing the colour).
+--   omarchyBackgroundSelector (omarchy's Style → Background) = the home list
+--     + the theme's own backgrounds.
+-- Esc goes back along the path taken, to the row left (walker patches 0003/0005).
+--
+-- Keys on a painting row, everywhere: Enter opens its card, Ctrl+Enter applies it
+-- with its fit (M.fit_of), Ctrl+F stars it. Other rows do what they say on Enter;
+-- which keys close the picker is one table in walker's config.toml.
 --
 -- Previews (the big pane) are real GTK widgets (walker "ui" previews, templates
 -- preview_card.xml / preview_mosaic.xml in the walker theme), filled from here: a
--- painting shows its card (main painting, its 4 most similar labelled, caption
--- with metadata and palette swatches); a collection, kind or list shows a mosaic
--- of its most typical paintings; a fit shows that crop itself. The list on the
--- left is one column of rows.
---   omarchyBackgroundSelector (omarchy's Style → Background) = the home grid
---                   + theme backgrounds; details in omarchyBackgroundDetails
---
--- One set of keys on every painting tile, in every grid:
---   Enter   apply it with its fit (M.fit_of), close
---   Ctrl+O  its fit options and the paintings most like it (details menu)
---   Ctrl+F  toggle favourite
---   Esc     back (each menu's Parent)
--- Other tiles (shortcuts, collections, fits) do what they show on Enter.
--- Several *Details/*Shelf menus exist only because elephant's Parent (Esc
--- target) is fixed per menu; their entries all come from the functions here.
+-- painting shows its card, a collection, kind, list or colour a mosaic of its
+-- paintings, a fit that crop itself. Every part of a card is also a row of the
+-- wallpaperCard menu, so it can be selected and opened.
 
 local M = {}
 
@@ -367,40 +362,62 @@ function M.context(rows)
 end
 
 -- ── submenu values ───────────────────────────────────────────────────────────
--- Values that open a submenu carry a per-render nonce ("value\tnonce"): elephant
--- keeps only each menu's last activated value, and the nonce lets a details
--- menu tell a fresh pick in its parent from the one it already showed.
-local NONCE = string.format("%d.%d", os.time(), math.floor(os.clock() * 1e6))
+-- Entry values are typed and carry a per-render nonce: "<type>|<payload>\tnonce",
+-- type p = painting source, c = collection spec "kind\tvalue", k = kind,
+-- h = colour "#rrggbb", s = setting. Elephant keeps only each menu's last
+-- activated value (any action sets it, Ctrl+F too); the nonce tells a fresh
+-- pick from an old one, the type tells a menu which values are meant for it.
+-- Esc goes back along the path actually taken (walker patch 0005), so one menu
+-- serves every place it is opened from.
+-- elephant's CPU time in µs: grows with every render (each runs Lua), so a later
+-- menu's values carry a larger nonce than an earlier one's.
+local NONCE = string.format("%d", math.floor(os.clock() * 1e6))
 
-local function tagged(v)
-  return v .. "\t" .. NONCE
+local function tagged(kind, v)
+  return kind .. "|" .. v .. "\t" .. NONCE
 end
 
+-- (type, payload) of a tagged value.
 local function untag(v)
-  return ((v or ""):gsub("\t[^\t]*$", ""))
+  local kind, payload = (v or ""):gsub("\t[^\t]*$", ""):match("^(%a)|(.*)$")
+  return kind, payload or ""
 end
 
--- What the user picked in `menu` (its last activated value, nonce removed).
-function M.picked(menu)
-  return untag(lastMenuValue(menu))
+-- The payload of `menu`'s last value if it has type `kind`, else "".
+function M.picked(menu, kind)
+  local k, payload = untag(lastMenuValue(menu))
+  return k == kind and payload or ""
 end
 
--- The painting a details menu shows: the one its parent opened it for, until
--- Ctrl+O on a similar painting re-focuses it (M.focus, a lua: action).
--- state() = { parent value seen, focused source }, per menu, in elephant.
-function M.subject(parent)
-  local pv = lastMenuValue(parent) or ""
+-- What a menu opened from several `parents` was opened for: the newest value of
+-- type `kind` among them (one whose nonce changed since this menu last looked).
+-- state() = { json of values seen, pick, focus }, per menu, in elephant;
+-- `focus` (set by M.focus) overrides the pick until the next fresh pick.
+function M.fresh(parents, kind)
   local st = state()
-  if st[1] ~= pv then
-    setState({ pv, "" })
-    return untag(pv)
+  local seen = (st[1] and st[1] ~= "" and jsonDecode(st[1])) or {}
+  local pick, focus = st[2] or "", st[3] or ""
+  local newest = -1
+  for _, p in ipairs(parents) do
+    local v = lastMenuValue(p) or ""
+    if v ~= (seen[p] or "") then
+      seen[p] = v
+      local k, payload = untag(v)
+      local n = tonumber(v:match("\t(%d+)$") or "") or 0
+      if k == kind and n > newest then -- several changed (Ctrl+F counts): the newest
+        newest, pick, focus = n, payload, ""
+      end
+    end
   end
-  return (st[2] and st[2] ~= "") and st[2] or untag(pv)
+  setState({ jsonEncode(seen), pick, focus })
+  return focus ~= "" and focus or pick
 end
 
+-- Re-focus a menu that uses M.fresh on `value` (a lua: action).
 function M.focus(value)
   local st = state()
-  setState({ st[1] or "", untag(value) })
+  local _, payload = untag(value)
+  setState({ st[1] or "", st[2] or "", payload })
 end
 
 -- ── search ranking ───────────────────────────────────────────────────────────
@@ -658,14 +675,14 @@ function M.kinds_preview(kinds, ctx)
   return M.mosaic(tiles, { title = "Browse", meta = count(total, "collection") .. " in " .. count(#kinds, "kind") }, hexes)
 end
 
--- A painting tile. `details` = submenu for Ctrl+O; `focus` = true in a details
--- menu, where Ctrl+O re-focuses that menu on the painting instead.
-function M.painting(r, ctx, details, focus)
+-- A painting row. Enter opens its card (`card` menu; in a card, `focus` = true
+-- re-focuses that card on it instead), Ctrl+Enter applies it, Ctrl+F stars it.
+function M.painting(r, ctx, card, focus)
   local mark = (M.is_current(r, ctx.current) and "● " or "") .. (ctx.favs[r.source] and "★ " or "")
   local e = {
     Text = mark .. r.title,
     Subtext = table.concat(push({}, r.artist ~= "" and r.artist or "My backgrounds", r.year), "  ·  "),
-    Value = tagged(r.source),
+    Value = tagged("p", r.source),
     Icon = M.tile(r),
     Actions = {
       activate = "wallpaper-crop --set auto " .. M.sh(r.source),
@@ -675,8 +692,8 @@ function M.painting(r, ctx, details, focus)
   e.Preview, e.PreviewType = M.card(r, ctx)
   if focus then
     e.Actions.details = "lua:Focus"
-  elseif details then
-    e.SubMenu = details
+  elseif card then
+    e.SubMenu = card
   end
   return e
 end
@@ -738,7 +755,7 @@ local function collection_tile(c, menu, ctx)
   local e = {
     Text = c.name,
     Subtext = c.label .. "  ·  " .. count(c.count, "painting"),
-    Value = tagged(c.spec),
+    Value = tagged("c", c.spec),
     SubMenu = menu,
     Icon = r and M.tile(r) or nil,
   }
@@ -767,28 +784,11 @@ local function search_collections(cols, query)
   return out
 end
 
--- The value a menu opened from several parents was opened for: whichever
--- parent's last value changed (nonce) since this menu last looked.
-function M.fresh(parents)
-  local st = state()
-  local seen = (st[1] and st[1] ~= "" and jsonDecode(st[1])) or {}
-  local pick = st[2] or ""
-  for _, p in ipairs(parents) do
-    local v = lastMenuValue(p) or ""
-    if v ~= (seen[p] or "") then
-      pick = v
-    end
-    seen[p] = v
-  end
-  setState({ jsonEncode(seen), pick })
-  return untag(pick)
-end
-
 -- ── screens ──────────────────────────────────────────────────────────────────
 
 -- Home: shortcuts, then every painting; typing searches paintings (keywords +
 -- semantic) and shows the matching collections first.
--- menus = { details, shelf, browse, settings }.
+-- menus = { card, collection, browse, settings }.
 function M.home_entries(query, menus)
   local rows = M.read_index()
   local ctx = M.context(rows)
@@ -798,10 +798,10 @@ function M.home_entries(query, menus)
       if i > 4 then
         break
       end
-      table.insert(entries, collection_tile(c, menus.shelf, ctx))
+      table.insert(entries, collection_tile(c, menus.collection, ctx))
     end
     for _, r in ipairs(M.search_rows(rows, query, ctx)) do
-      table.insert(entries, M.painting(r, ctx, menus.details))
+      table.insert(entries, M.painting(r, ctx, menus.card))
     end
     return ranked(entries, query)
   end
@@ -815,7 +815,7 @@ function M.home_entries(query, menus)
     end
   end
   local function shortcut(text, sub, value, menu, r, preview, preview_type)
-    local e = { Text = text, Subtext = sub, Value = tagged(value), SubMenu = menu, Icon = r and M.tile(r) or nil }
+    local e = { Text = text, Subtext = sub, Value = value, SubMenu = menu, Icon = r and M.tile(r) or nil }
     if preview then
       e.Preview, e.PreviewType = preview, preview_type
     elseif r then
@@ -832,26 +832,27 @@ function M.home_entries(query, menus)
     end
   end
   if #favs > 0 then
-    shortcut("★  Favourites", count(#favs, "painting"), "list\tfavorites", menus.shelf, first_of(favs),
+    shortcut("★  Favourites", count(#favs, "painting"), tagged("c", "list\tfavorites"), menus.collection, first_of(favs),
              M.list_preview("Favourites", count(#favs, "painting") .. "  ·  Ctrl+F on any painting", favs, ctx))
   end
   if #recent > 0 then
-    shortcut("󰋚  Recent", count(#recent, "painting") .. " applied lately", "list\trecent", menus.shelf,
+    shortcut("󰋚  Recent", count(#recent, "painting") .. " applied lately", tagged("c", "list\trecent"), menus.collection,
              first_of(recent), M.list_preview("Recent", "applied lately, newest first", recent, ctx))
   end
   local kinds = ctx.gallery.kinds
   local cols = M.collections(kinds)
-  shortcut("󰉋  Browse", count(#cols, "collection") .. "  ·  movements, artists, subjects, moods…", "browse",
+  shortcut("󰉋  Browse", count(#cols, "collection") .. "  ·  movements, artists, subjects, moods…", tagged("s", "browse"),
            menus.browse, cols[1] and by_source[cols[1].members[1]], M.kinds_preview(kinds, ctx))
-  shortcut("  Settings", "auto-cycle, cycle modes, library", "settings", menus.settings, current)
+  shortcut("  Settings", "auto-cycle, interval, cycle modes, library", tagged("s", "settings"), menus.settings,
+           current)
   for _, r in ipairs(rows) do
-    table.insert(entries, M.painting(r, ctx, menus.details))
+    table.insert(entries, M.painting(r, ctx, menus.card))
   end
   return entries
 end
 
 -- Paintings of one collection (spec "kind\tvalue"), searchable.
-function M.shelf_entries(spec, details, query)
+function M.shelf_entries(spec, card, query)
   local ctx = M.context()
   local rows = M.rows_for(spec, ctx.rows)
   if not rows then
@@ -863,7 +864,7 @@ function M.shelf_entries(spec, details, query)
   end
   local entries = {}
   for _, r in ipairs(rows) do
-    table.insert(entries, M.painting(r, ctx, details))
+    table.insert(entries, M.painting(r, ctx, card))
   end
   return searching and ranked(entries, query) or entries
 end
@@ -892,7 +893,7 @@ function M.browse_entries(facet_menu, collection_menu, query)
     local e = {
       Text = k.label,
       Subtext = count(#cols, "collection") .. "  ·  " .. table.concat(names, ", ") .. (#cols > 3 and "…" or ""),
-      Value = tagged(k.key),
+      Value = tagged("k", k.key),
       SubMenu = facet_menu,
       Icon = r and M.tile(r) or nil,
     }
@@ -902,10 +903,8 @@ function M.browse_entries(facet_menu, collection_menu, query)
   return entries
 end
 
--- One kind's collections (biggest first), searchable; `kind_value` is the kind
--- key, or a collection spec "kind\tvalue" (then that kind).
-function M.facet_entries(kind_value, collection_menu, query)
-  local kind = (kind_value or ""):match("^([^\t]*)")
+-- One kind's collections (biggest first), searchable.
+function M.facet_entries(kind, collection_menu, query)
   local ctx = M.context()
   local cols = {}
   for _, c in ipairs(M.collections(ctx.gallery.kinds)) do
@@ -924,9 +923,75 @@ function M.facet_entries(kind_value, collection_menu, query)
   return searching and ranked(entries, query) or entries
 end
 
--- Details of one painting: its fits (Enter applies, and remembers the fit for
--- this painting), then the paintings most like it (Clipstral, nearest first) —
--- the same painting tiles as everywhere, Ctrl+O re-focusing this grid on them.
+-- ── colours ──────────────────────────────────────────────────────────────────
+local function rgb(hex)
+  return tonumber(hex:sub(2, 3), 16) or 0, tonumber(hex:sub(4, 5), 16) or 0, tonumber(hex:sub(6, 7), 16) or 0
+end
+
+-- "Redmean" colour distance (cheap perceptual weighting of sRGB; 0 … ~765).
+local function cdist(a, b)
+  local r1, g1, b1 = rgb(a)
+  local r2, g2, b2 = rgb(b)
+  local rm = (r1 + r2) / 2
+  local dr, dg, db = r1 - r2, g1 - g2, b1 - b2
+  return math.sqrt((2 + rm / 256) * dr * dr + 4 * dg * dg + (2 + (255 - rm) / 256) * db * db)
+end
+
+-- Paintings whose palette holds a colour close to `hex`, closest first (a
+-- painting's leading colours count more than its minor ones).
+local COLOUR_NEAR = 24
+
+function M.colour_matches(hex, ctx)
+  local hits = {}
+  for src, sw in pairs(ctx.gallery.swatches) do
+    if ctx.by_source[src] then
+      local best
+      for i, h in ipairs(sw) do
+        local d = cdist(hex, h) * (1 + 0.15 * (i - 1))
+        best = (not best or d < best) and d or best
+      end
+      if best and best <= COLOUR_NEAR then
+        table.insert(hits, { src = src, d = best })
+      end
+    end
+  end
+  table.sort(hits, function(a, b)
+    if a.d ~= b.d then return a.d < b.d end
+    return a.src < b.src
+  end)
+  local out = {}
+  for i, h in ipairs(hits) do
+    out[i] = h.src
+  end
+  return out
+end
+
+-- Paintings sharing a colour (opened from a card's colour row).
+function M.colour_entries(hex, card, query)
+  if hex == "" then
+    return {}
+  end
+  local ctx = M.context()
+  local rows = {}
+  for _, s in ipairs(M.colour_matches(hex, ctx)) do
+    table.insert(rows, ctx.by_source[s])
+  end
+  local searching = query and query ~= ""
+  if searching then
+    rows = M.search_rows(rows, query, ctx)
+  end
+  local entries = {}
+  for _, r in ipairs(rows) do
+    table.insert(entries, M.painting(r, ctx, card))
+  end
+  return searching and ranked(entries, query) or entries
+end
+
+-- ── the card ───────────────────────────────────────────────────────────────
+-- A painting's card, every part a row: set it as wallpaper, its fits, the
+-- paintings most like it (Enter re-focuses the card on one), the collections it
+-- belongs to (artist, movement, subjects, moods, genres, era, palettes) and its
+-- palette colours (each opens the paintings sharing that colour).
 local VARIANTS = {
   { "smart", "Smart crop", "largest 16:9 window where the eye goes" },
   { "closer", "Closer", "85% zoom on the focal area" },
@@ -935,22 +1000,23 @@ local VARIANTS = {
   { "full", "Full painting", "uncropped, edge-colour bars" },
 }
 
-function M.detail_entries(parent)
-  local source = M.subject(parent)
-  local rows = M.read_index()
-  local by_source, row = {}, nil
-  for _, r in ipairs(rows) do
-    by_source[r.source] = r
-    if r.source == source then
-      row = r
-    end
-  end
+local CARD_KINDS = { "artist", "movement", "subject", "mood", "genre", "era", "palette" }
+
+-- menus = { collection, colour }
+function M.card_entries(source, menus)
+  local ctx = M.context()
+  local row = ctx.by_source[source]
   if not row then
     return {}
   end
-  local ctx = M.context(rows)
   local fit = M.fit_of(row, ctx.fits)
   local entries = {}
+
+  local apply = M.painting(row, ctx)
+  apply.Text = "󰸉  Set as wallpaper"
+  apply.Subtext = row.title .. "  ·  " .. who(row)
+  table.insert(entries, apply)
+
   for _, def in ipairs(VARIANTS) do
     local key, label, desc = def[1], def[2], def[3]
     if row.plan[key] then
@@ -963,7 +1029,7 @@ function M.detail_entries(parent)
         end
       end
       table.insert(entries, {
-        Text = (key == fit and "✓ " or "") .. label,
+        Text = "Fit: " .. label .. (key == fit and "  ✓" or ""),
         Subtext = table.concat(notes, "  ·  "),
         Value = key,
         Icon = M.thumb(row, key),
@@ -974,10 +1040,41 @@ function M.detail_entries(parent)
       })
     end
   end
+
   for _, s in ipairs(row.near) do
-    if by_source[s] then
-      table.insert(entries, M.painting(by_source[s], ctx, nil, true))
+    local n = ctx.by_source[s]
+    if n then
+      local e = M.painting(n, ctx, nil, true)
+      e.Subtext = "Similar  ·  " .. e.Subtext
+      table.insert(entries, e)
     end
+  end
+
+  local cols = M.collections(ctx.gallery.kinds)
+  for _, kind in ipairs(CARD_KINDS) do
+    for _, c in ipairs(cols) do
+      if c.kind == kind then
+        for _, m in ipairs(c.members) do
+          if m == source then
+            table.insert(entries, collection_tile(c, menus.collection, ctx))
+            break
+          end
+        end
+      end
+    end
+  end
+
+  for _, hex in ipairs(ctx.gallery.swatches[source] or {}) do
+    local matches = M.colour_matches(hex, ctx)
+    local e = {
+      Text = hex,
+      Subtext = "Colour  ·  " .. count(#matches, "painting") .. " share it",
+      Value = tagged("h", hex),
+      SubMenu = menus.colour,
+      Icon = "color:" .. hex,
+    }
+    e.Preview, e.PreviewType = M.list_preview(hex, count(#matches, "painting") .. " with this colour", matches, ctx)
+    table.insert(entries, e)
   end
   return entries
 end
@@ -1047,10 +1144,10 @@ function M.settings_entries(choice_menu)
       cycling and "systemctl --user disable --now wallpaper-cycle.timer"
               or "systemctl --user enable --now wallpaper-cycle.timer")
   add("󰔛  Change every: " .. interval_name(s.interval or "5min"), "how often auto-cycle shows a new painting  ·  Enter: choose",
-      nil, { Value = tagged("interval"), SubMenu = choice_menu })
+      nil, { Value = tagged("s", "interval"), SubMenu = choice_menu })
   add("󰕲  Cycle from: " .. (favourites and "Favourites" or "Whole library"),
       (now.pool_size and M.count(now.pool_size, "painting") .. "  ·  " or "") .. "Enter: choose",
-      nil, { Value = tagged("pool"), SubMenu = choice_menu })
+      nil, { Value = tagged("s", "pool"), SubMenu = choice_menu })
   local tod
   if now.band then
     tod = string.format("now %s: %s  ·  %d of %d %s fit", now.band, table.concat(now.band_moods, ", "):lower(),

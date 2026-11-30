@@ -824,9 +824,34 @@ def set_wallpaper(args) -> int:
             src = ImageOps.exif_transpose(Image.open(e.image)).convert("RGB")
             target.parent.mkdir(parents=True, exist_ok=True)
             render(src, variant, plan[variant]["box"], size).save(target, quality=95, subsampling=0)
-    rc = subprocess.call(["omarchy-theme-bg-set", str(target)])
+    rc = apply_background(target)
     if rc == 0:
         remember("recent", e.source, limit=40)
+    return rc
+
+
+def apply_background(target: Path) -> int:
+    """Make `target` the wallpaper: re-point omarchy's current/background link
+    (atomically) and restart swaybg in its own transient unit. omarchy-theme-bg-set
+    backgrounds swaybg with setsid, which dies with the caller's cgroup when the
+    caller is a short-lived unit (the cycle timer) — a black desktop. The lock
+    and login copies follow the link via sddm-background-sync.path."""
+    link = HOME / ".config/omarchy/current/background"
+    tmp = link.with_name(".background.new")
+    tmp.unlink(missing_ok=True)
+    os.symlink(target, tmp)
+    os.replace(tmp, link)
+    # Start the new swaybg before stopping the old one: both draw on the
+    # background layer, so the swap has no black frame (it runs every few min).
+    old = subprocess.run(["pgrep", "-x", "swaybg"], capture_output=True, text=True).stdout.split()
+    rc = subprocess.call(["uwsm-app", "-t", "service", "-s", "b", "--",
+                          "swaybg", "-i", str(link), "-m", "fill"])
+    if rc == 0 and old:
+        import time
+        time.sleep(0.6)  # let the new surface map before the old one goes
+        subprocess.call(["kill", *old])
+    elif rc != 0:
+        print("could not start swaybg; keeping the previous one", file=sys.stderr)
     return rc
 
 
@@ -845,17 +870,46 @@ def remember(name: str, source: str, limit: int | None = None, toggle: bool = Fa
     return listed
 
 
+def gaming() -> bool:
+    try:
+        out = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=5).stdout
+        return any(re.match(r"^(steam_app_|gamescope)", c.get("class", "")) for c in json.loads(out or "[]"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def surprise(args) -> int:
-    """Apply a random painting's smart crop (from favorites with --from favorites)."""
+    """Apply the next painting from a shuffle bag over the pool (favourites with
+    `--random favorites`, falling back to the whole library). Every painting is
+    shown once, in random order, before any repeats; the bag is refilled and
+    reshuffled when empty and drops paintings that left the pool. Square-ish
+    works get the uncropped "full" variant, which reads better than any crop."""
     import random
     index = load_index(args.out / "index.tsv")
     pool = list(index)
     if args.random == "favorites" and (STATE / "favorites").exists():
         favs = [l for l in (STATE / "favorites").read_text().splitlines() if l in index]
         pool = favs or pool
+    if not pool:
+        sys.exit("wallpaper library is empty (run wallpaper-crop)")
     current = os.path.realpath(HOME / ".config/omarchy/current/background")
-    pool = [k for k in pool if str(args.out / index[k].path) != current] or pool
-    args.set = ["smart", random.choice(pool)]
+
+    bag_path = STATE / f"cycle-bag-{args.random}"
+    allowed = set(pool)
+    bag = [l for l in bag_path.read_text().splitlines() if l in allowed] if bag_path.exists() else []
+    if not bag:
+        bag = pool[:]
+        random.shuffle(bag)
+    pick = bag.pop(0)
+    if str(args.out / index[pick].path) == current and bag:  # don't "change" to the same one
+        bag.append(pick)
+        pick = bag.pop(0)
+    STATE.mkdir(parents=True, exist_ok=True)
+    bag_path.write_text("\n".join(bag) + ("\n" if bag else ""))
+
+    e = index[pick]
+    square = e.src_h and e.src_w / e.src_h < 1.25
+    args.set = ["full" if square and "full" in e.boxes() else "smart", pick]
     return set_wallpaper(args)
 
 
@@ -866,6 +920,8 @@ def main() -> int:
     ap.add_argument("--set", nargs=2, metavar=("VARIANT", "SOURCE"), help="apply a variant as the wallpaper")
     ap.add_argument("--fav", metavar="SOURCE", help="toggle a painting in the favorites list")
     ap.add_argument("--notify", action="store_true", help="with --fav: confirm with a desktop notification")
+    ap.add_argument("--skip-while-gaming", action="store_true",
+                    help="with --random: do nothing while a game (steam_app_*/gamescope) is open")
     ap.add_argument("--random", nargs="?", const="all", choices=["all", "favorites"],
                     help="apply a random painting (smart crop)")
     ap.add_argument("--preview", type=Path, help="only write debug overlays here; library untouched")
@@ -883,6 +939,9 @@ def main() -> int:
                              e.title if e else Path(source).stem])
         return 0
     if args.random:
+        if args.skip_while_gaming and gaming():
+            print("game running; wallpaper unchanged")
+            return 0
         return surprise(args)
     return set_wallpaper(args) if args.set else build(args)
 

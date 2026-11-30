@@ -1,0 +1,12 @@
+[Unit]
+Description=Show the next painting from the wallpaper favourites
+# Desktop, lock screen and SDDM login follow automatically: wallpaper-crop
+# --set re-points ~/.config/omarchy/current/background, which
+# sddm-background-sync.path turns into the lock/login copies (wallpaper-sync).
+
+[Service]
+Type=oneshot
+# Shuffle bag over the favourites (whole library if none); square works use the
+# uncropped variant; skipped while a game is open.
+ExecStart=%h/.local/bin/wallpaper-crop --random favorites --skip-while-gaming
+Environment=PATH=%h/.local/share/proto/shims:%h/.local/bin:%h/.local/share/omarchy/bin:/usr/local/bin:/usr/bin

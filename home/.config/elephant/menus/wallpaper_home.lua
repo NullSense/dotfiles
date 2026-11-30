@@ -32,7 +32,23 @@ function GetEntries()
     table.insert(entries, e)
   end
 
-  add({ Text = "󰒝  Surprise me", Subtext = "a random painting, smart-cropped", Preview = cur_thumb,
+  -- Auto-cycle (wallpaper-cycle.timer): shuffle bag over the favourites every
+  -- 5 min; desktop, lock screen and login all follow.
+  local st = io.popen("systemctl --user is-active wallpaper-cycle.timer 2>/dev/null")
+  local cycling = st and st:read("*l") == "active"
+  if st then
+    st:close()
+  end
+  add({ Text = "󰒭  Next wallpaper", Subtext = "next painting from the favourites shuffle", Preview = cur_thumb,
+        Actions = { activate = "systemctl --user start --no-block wallpaper-cycle.service" } })
+  add({ Text = cycling and "󰑖  Auto-cycle: on" or "󰑖  Auto-cycle: off",
+        Subtext = (cycling and "every 5 min through your favourites  ·  Enter turns it off"
+                   or "Enter: change wallpaper every 5 min through your favourites")
+                  .. "  ·  desktop, lock & login stay in sync",
+        Preview = cur_thumb,
+        Actions = { activate = cycling and "systemctl --user disable --now wallpaper-cycle.timer"
+                                       or "systemctl --user enable --now wallpaper-cycle.timer" } })
+  add({ Text = "󰒝  Surprise me", Subtext = "a random painting from the whole library", Preview = cur_thumb,
         Actions = { activate = "wallpaper-crop --random" } })
   if #favs > 0 then
     add({ Text = "󰒝  Surprise me from favourites", Subtext = n(#favs, "favourite"),

@@ -1,0 +1,14 @@
+[Unit]
+Description=Cycle the wallpaper every 5 minutes
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Timer]
+# First change 5 min after login (the login wallpaper stays put), then every
+# 5 min. Change the interval with `systemctl --user edit wallpaper-cycle.timer`.
+OnActiveSec=5min
+OnUnitActiveSec=5min
+AccuracySec=1min
+
+[Install]
+WantedBy=graphical-session.target

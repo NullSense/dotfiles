@@ -29,7 +29,11 @@ Library (OUT defaults to ~/Pictures/wallpapers):
   OUT/.screens/<W>x<H>/<same path>        the same wallpaper rendered for every other detected
                                           monitor size (hyprctl monitors), from the source
   OUT/.thumbs/crops/…/<variant>.jpg       2560x1440 previews for the wallpaper picker
-  OUT/.thumbs/crops/…/tile.jpg            640x360 smart-crop tile for the picker's painting grids
+  OUT/.thumbs/crops/…/tile.jpg            640x360 smart-crop tile: picker list rows, gallery tiles
+  OUT/.thumbs/crops/…/card.jpg            the picker's preview of a painting (see Gallery previews)
+  OUT/.thumbs/.collections/…              mosaic previews of collections and collection kinds
+  OUT/collections.json                    collections (movement, artist, subject, mood, genre,
+                                          palette, era) with their most typical paintings first
   OUT/index.tsv                           metadata, crop boxes and the 12 most similar paintings
   OUT/embeddings.npz                      Clipstral image embedding per painting (see Embeddings)
 Every final image is one Lanczos step in linear light from the source window
@@ -42,7 +46,7 @@ with "_" or "." (e.g. harpe/_upscaled) are skipped.
                                           # "auto" = the painting's fit (see Fits), any other is
                                           # remembered as its fit
   wallpaper-crop --random [all|favorites] # apply the next painting (cycle modes, see Cycle)
-  wallpaper-crop --cycle KEY[=VALUE]      # pool=favorites|all, time-of-day|spread|accent=on|off
+  wallpaper-crop --cycle KEY[=VALUE]      # pool=favorites|all, interval=1min…3h, time-of-day|spread|accent=on|off
   wallpaper-crop --cycle-status           # JSON: modes and what they pick from right now
   wallpaper-crop --restore                # re-apply the current wallpaper on every monitor
   wallpaper-crop --fav SOURCE             # toggle favorite
@@ -64,6 +68,7 @@ http://127.0.0.1:9292).
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import re
@@ -115,9 +120,10 @@ VARIANTS = [*ZOOMS, "center", "full"]
 # so every preview (smart crop included) is its own 1440p render.
 THUMB = (2560, 1440)
 THUMB_QUALITY = 90
-# Grid tile: a painting in the picker's painting grids (walker loads it as the
-# entry's icon, about 230x130 pt in its 2-column grid: 640 px covers 2x).
+# Tile: a painting in the picker's list (walker loads it as the entry's icon) and
+# in the gallery previews; main: the painting in its card. Both are composed again.
 TILE = (640, 360)
+CARD_MAIN = (1920, 1080)
 TILE_QUALITY = 95
 NEIGHBOURS = 12
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
@@ -693,7 +699,7 @@ class Output:
     size: tuple[int, int]
     quality: int = WALL_QUALITY
     subsampling: int = 0      # 0 = 4:4:4, 2 = 4:2:0
-    upscale: bool = False     # only grid tiles, which have a fixed size
+    upscale: bool = False     # only gallery parts, which have fixed sizes
 
 
 def load_source(e: "Entry") -> Image.Image:
@@ -781,9 +787,10 @@ def wall_outputs(out: Path, e: "Entry", variant: str, base: tuple[int, int],
 
 
 def preview_outputs(out: Path, e: "Entry") -> list[Output]:
-    """Picker previews (every variant, smart included) and the grid tile."""
+    """Picker previews (every variant, smart included) and the gallery parts."""
     tdir = stem_dir(out, ".thumbs", e.path)
     outs = [Output(tdir / f"{v}.jpg", v, THUMB, THUMB_QUALITY, 2) for v in e.boxes()]
+    outs.append(Output(tdir / "main.jpg", "smart", CARD_MAIN, TILE_QUALITY, 0, True))
     outs.append(Output(tdir / "tile.jpg", "smart", TILE, TILE_QUALITY, 0, True))
     return outs
 
@@ -1012,6 +1019,286 @@ def dominant_colours(img: Image.Image, n: int = 5) -> list[tuple[tuple[int, int,
     return out[:n]
 
 
+# ── gallery previews ──────────────────────────────────────────────────────────
+# What the picker's big pane shows (2560x1440 = the 1280x720 pt pane at 2x):
+#   painting card (.thumbs/…/card.jpg)
+#     ┌───────────────────────────┬──────┐
+#     │ smart crop 1920x1080      │ near │  the 4 most similar paintings, 640x360,
+#     │                           │ near │  each labelled with title and artist
+#     ├───────────────────────────┤ near │
+#     │ title / artist · year · movement / tags / museum · size   palette │ near │
+#     └───────────────────────────┴──────┘
+#   mosaic of a collection (.thumbs/.collections/<kind>/<value>.jpg) or a kind
+#   (.thumbs/.collections/<kind>.jpg): 4x3 tiles (its most typical paintings, or
+#   its biggest collections) over the same caption band.
+# Composed from the main.jpg/tile.jpg parts, so new neighbours or members only
+# re-compose; signatures in .thumbs/.gallery.json.
+GALLERY_VERSION = "gallery-2"
+COLLECTIONS_DIR = ".collections"
+COLLECTION_KINDS = [  # key, plural, singular
+    ("movement", "Movements", "Movement"), ("artist", "Artists", "Artist"),
+    ("subject", "Subjects", "Subject"), ("mood", "Light & mood", "Light & mood"),
+    ("genre", "Genres", "Genre"), ("palette", "Palettes", "Palette"), ("era", "Eras", "Era"),
+]
+COLLECTION_MIN = 2  # a "collection" of one painting is just that painting
+
+
+@functools.lru_cache(maxsize=None)
+def font(pattern: str, size: int):
+    """A system font by fontconfig pattern (Pillow's default font if none)."""
+    from PIL import ImageFont
+    try:
+        r = subprocess.run(["fc-match", "-f", "%{file}\t%{index}", pattern], capture_output=True, text=True, timeout=5)
+        path, _, idx = r.stdout.partition("\t")
+        return ImageFont.truetype(path, size, index=int(idx or 0))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ImageFont.load_default(size)
+
+
+def mix(a, b, t: float) -> tuple[int, int, int]:
+    return tuple(round(x * (1 - t) + y * t) for x, y in zip(a, b))
+
+
+def fit_text(draw, text: str, fnt, width: int) -> str:
+    if draw.textlength(text, font=fnt) <= width:
+        return text
+    while text and draw.textlength(text + "…", font=fnt) > width:
+        text = text[:-1]
+    return text.rstrip() + "…"
+
+
+def era(year: str) -> str | None:
+    m = re.search(r"\d{4}", year or "")
+    if not m:
+        return None
+    y = int(m[0])
+    return f"{y - y % 50}–{y - y % 50 + 49}"
+
+
+def facet_values(e: "Entry", key: str) -> list[str]:
+    """The values of one collection kind for a painting (the picker's facets)."""
+    tags = json.loads(e.tags) if e.tags else {}
+    if key == "artist":
+        return [e.artist or "My backgrounds"]
+    if key in ("movement", "genre"):
+        return json.loads(getattr(e, key) or "[]")
+    if key == "era":
+        return [v] if (v := era(e.year)) else []
+    return tags.get(key) or []
+
+
+def card_tags(e: "Entry") -> list[str]:
+    t = json.loads(e.tags) if e.tags else {}
+    return [*(t.get("subject") or [])[:2], *(t.get("mood") or [])[:2]]
+
+
+def collections(index: dict[str, "Entry"], store: "Embeddings") -> list[dict]:
+    """Every kind's collections (2+ paintings), biggest first, each with its members
+    ordered most typical first (cosine to the members' mean Clipstral embedding)."""
+    vec = {s: v.astype(np.float32) for s, (_, v) in store.rows.items()}
+
+    def typical(members: list[str]) -> list[str]:
+        have = [s for s in members if s in vec]
+        if not have:
+            return members
+        m = np.stack([vec[s] for s in have])
+        c = m.mean(0)
+        c /= np.linalg.norm(c) + 1e-12
+        order = [have[i] for i in np.argsort(-(m @ c))]
+        return order + [s for s in members if s not in vec]
+
+    kinds = []
+    for key, plural, singular in COLLECTION_KINDS:
+        groups: dict[str, list[str]] = {}
+        for e in index.values():
+            for v in facet_values(e, key):
+                groups.setdefault(v, []).append(e.source)
+        cols = [{"value": v, "count": len(m), "members": typical(m),
+                 "mosaic": f".thumbs/{COLLECTIONS_DIR}/{key}/{v.replace('/', '∕')}.jpg"}
+                for v, m in groups.items() if len(m) >= COLLECTION_MIN and v not in ("Unclassified", "Undated")]
+        cols.sort(key=lambda c: (-c["count"], c["value"]))
+        if cols:
+            kinds.append({"key": key, "label": plural, "singular": singular, "collections": cols,
+                          "paintings": len({s for c in cols for s in c["members"]}),
+                          "mosaic": f".thumbs/{COLLECTIONS_DIR}/{key}.jpg"})
+    return kinds
+
+
+def label_tile(img, d, box, lines: list[tuple[str, object, tuple]], bg) -> None:
+    """Paste-time label: darken the tile's bottom and write 1-2 lines on it."""
+    x0, y0, x1, y1 = box
+    h = 34 + 34 * len(lines)
+    for k in range(h):
+        d.line([(x0, y1 - h + k), (x1, y1 - h + k)], fill=(*bg, int(215 * (k / (h - 1)) ** 0.8)))
+    y = y1 - 16 - 34 * (len(lines) - 1)
+    for text, fnt, colour in lines:
+        d.text((x0 + 20, y), fit_text(d, text, fnt, x1 - x0 - 40), font=fnt, fill=colour, anchor="ls")
+        y += 34
+
+
+def caption(d, img, box, title: str, meta: str, tags: list[str], info: str, swatch_src, colours) -> None:
+    """The caption band: title / meta / TAGS / info on the left, palette on the right."""
+    bg, fg, accent = colours["background"], colours["foreground"], colours["accent"]
+    x0, y0, x1, y1 = box
+    pad, swatch, gap = 56, 84, 18
+    sw_x = x1 - pad - 5 * swatch - 4 * gap
+    text_w = sw_x - x0 - pad - 48
+    title_font = next(f for f in (font("IBM Plex Sans:semibold", sz) for sz in (66, 58, 50))
+                      if d.textlength(title, font=f) <= text_w or f.size == 50)
+    d.text((x0 + pad, y0 + 100), fit_text(d, title, title_font, text_w), font=title_font, fill=fg, anchor="ls")
+    d.text((x0 + pad, y0 + 162), fit_text(d, meta, font("IBM Plex Sans", 34), text_w),
+           font=font("IBM Plex Sans", 34), fill=mix(fg, bg, 0.3), anchor="ls")
+    mono = font("IBM Plex Mono:medium", 25)
+    d.text((x0 + pad, y0 + 226), fit_text(d, "   ".join(t.upper() for t in tags), mono, text_w),
+           font=mono, fill=accent, anchor="ls")
+    small = font("IBM Plex Sans", 25)
+    d.text((x0 + pad, y0 + 286), fit_text(d, info, small, text_w), font=small, fill=mix(fg, bg, 0.5), anchor="ls")
+    hexes = font("IBM Plex Mono", 18)
+    sy = y0 + (y1 - y0 - swatch) // 2 - 14
+    for i, (rgb, _) in enumerate(dominant_colours(swatch_src, 5)):
+        x = sw_x + i * (swatch + gap)
+        d.rectangle((x, sy, x + swatch - 1, sy + swatch - 1), fill=rgb, outline=mix(bg, fg, 0.18), width=2)
+        d.text((x + swatch // 2, sy + swatch + 30), "#%02x%02x%02x" % rgb, font=hexes,
+               fill=mix(fg, bg, 0.45), anchor="ms")
+
+
+def compose_card(out: Path, e: "Entry", near: list["Entry"], colours: dict) -> Image.Image:
+    from PIL import ImageDraw
+    bg, fg = colours["background"], colours["foreground"]
+    W, H = THUMB
+    mw, mh = CARD_MAIN
+    tw, th = TILE
+    card = Image.new("RGB", (W, H), bg)
+    main = Image.open(stem_dir(out, ".thumbs", e.path) / "main.jpg").convert("RGB")
+    card.paste(main, (0, 0))
+    d = ImageDraw.Draw(card, "RGBA")
+    for i, n in enumerate(near[:4]):
+        x, y = mw, i * th
+        tile = stem_dir(out, ".thumbs", n.path) / "tile.jpg"
+        if tile.exists():
+            card.paste(Image.open(tile).convert("RGB"), (x, y))
+        label_tile(card, d, (x, y, x + tw, y + th), [
+            (n.title, font("IBM Plex Sans:semibold", 25), fg),
+            (" · ".join(v for v in (n.artist or "My backgrounds", n.year) if v), font("IBM Plex Sans", 22),
+             mix(fg, bg, 0.25))], bg)
+    d.rectangle((mw, 0, mw + 3, H), fill=bg)  # gutters
+    for i in range(1, 4):
+        d.rectangle((mw, i * th - 2, W, i * th + 1), fill=bg)
+    mv = json.loads(e.movement) if e.movement else []
+    info = json.loads(e.meta) if e.meta else {}
+    caption(d, card, (0, mh, mw, H), e.title,
+            "  ·  ".join(v for v in (e.artist or "My backgrounds", e.year, *mv[:1]) if v), card_tags(e),
+            "  ·  ".join(v for v in (info.get("museum"), f"{e.src_w}×{e.src_h} px",
+                                     "AI-enhanced copy" if e.pixels else "") if v),
+            main, colours)
+    d.rectangle((0, mh, mw - 1, mh + 1), fill=mix(bg, fg, 0.12))
+    return card
+
+
+def compose_mosaic(tiles: list[tuple[Path, list[str]]], title: str, meta: str, tags: list[str], info: str,
+                   colours: dict) -> Image.Image:
+    """4x3 labelled tiles over a caption band (collections and kinds)."""
+    from PIL import ImageDraw
+    bg, fg = colours["background"], colours["foreground"]
+    W, H = THUMB
+    tw, th = TILE
+    img = Image.new("RGB", (W, H), bg)
+    d = ImageDraw.Draw(img, "RGBA")
+    for i, (tile, lines) in enumerate(tiles[:12]):
+        x, y = (i % 4) * tw, (i // 4) * th
+        if tile.exists():
+            img.paste(Image.open(tile).convert("RGB"), (x, y))
+        styled = [(lines[0], font("IBM Plex Sans:semibold", 25), fg)]
+        styled += [(t, font("IBM Plex Sans", 22), mix(fg, bg, 0.25)) for t in lines[1:2]]
+        label_tile(img, d, (x, y, x + tw, y + th), styled, bg)
+    for c in range(1, 4):
+        d.rectangle((c * tw - 2, 0, c * tw + 1, 3 * th), fill=bg)
+    for r in range(1, 3):
+        d.rectangle((0, r * th - 2, W, r * th + 1), fill=bg)
+    grid = img.crop((0, 0, W, 3 * th))
+    caption(d, img, (0, 3 * th, W, H), title, meta, tags, info, grid, colours)
+    d.rectangle((0, 3 * th, W, 3 * th + 1), fill=mix(bg, fg, 0.12))
+    return img
+
+
+def ensure_gallery(out: Path, index: dict[str, "Entry"]) -> int:
+    """Cards for every painting, collections.json, and mosaics for every collection
+    and kind; (re)composes only what changed (painting, neighbours, members, theme)."""
+    import collections as _c
+    import hashlib
+    sig_path = out / ".thumbs" / ".gallery.json"
+    try:
+        sigs = json.loads(sig_path.read_text())
+    except (OSError, ValueError):
+        sigs = {}
+    colours = theme_colours()
+    mtime = lambda f: f.stat().st_mtime_ns if f.exists() else 0
+    tile_of = lambda s: stem_dir(out, ".thumbs", index[s].path) / "tile.jpg"
+    sig_of = lambda *parts: hashlib.sha1(json.dumps([GALLERY_VERSION, colours, *parts], default=str).encode()).hexdigest()
+    jobs = []  # (key, sig, target, compose)
+
+    for e in index.values():
+        tdir = stem_dir(out, ".thumbs", e.path)
+        if not (tdir / "main.jpg").exists():
+            continue
+        near = [index[s] for s in json.loads(e.similar or "[]") if s in index][:4]
+        sig = sig_of(e.title, e.artist, e.year, e.movement, card_tags(e), e.meta, e.src_w, e.pixels,
+                     mtime(tdir / "main.jpg"), [(n.title, n.artist, n.year, mtime(tile_of(n.source))) for n in near])
+        jobs.append((e.source, sig, tdir / "card.jpg",
+                     lambda e=e, near=near: compose_card(out, e, near, colours)))
+
+    kinds = collections(index, Embeddings(out / "embeddings.npz"))
+    for k in kinds:
+        for c in k["collections"]:
+            members = [index[s] for s in c["members"]]
+            years = sorted(int(m[0]) for e in members if (m := re.search(r"\d{4}", e.year or "")))
+            span = f"{years[0]}–{years[-1]}" if years else ""
+            common = _c.Counter(t for e in members for t in card_tags(e) if t != c["value"])
+            artists = _c.Counter(e.artist for e in members if e.artist)
+            tiles = [(tile_of(e.source), [e.title, " · ".join(v for v in (e.artist, e.year) if v)]) for e in members[:12]]
+            title = c["value"]
+            meta = "  ·  ".join(v for v in (k["singular"], f"{c['count']} paintings", span) if v)
+            tags = [t for t, _ in common.most_common(4)]
+            info = "" if k["key"] == "artist" else "  ·  ".join(a for a, _ in artists.most_common(3))
+            sig = sig_of(title, meta, tags, info, [(str(t), l, mtime(t)) for t, l in tiles])
+            jobs.append((c["mosaic"], sig, out / c["mosaic"],
+                         lambda tiles=tiles, a=(title, meta, tags, info): compose_mosaic(tiles, *a, colours)))
+        cols = k["collections"]
+        tiles = [(tile_of(c["members"][0]), [c["value"], f"{c['count']} paintings"]) for c in cols[:12]]
+        meta = f"{len(cols)} collections  ·  {k['paintings']} paintings"
+        info = "more: " + ", ".join(c["value"] for c in cols[12:15]) + ("…" if len(cols) > 15 else "")
+        sig = sig_of(k["label"], meta, info, [(str(t), l, mtime(t)) for t, l in tiles])
+        jobs.append((k["mosaic"], sig, out / k["mosaic"],
+                     lambda tiles=tiles, a=(k["label"], meta, [], info if len(cols) > 12 else ""):
+                     compose_mosaic(tiles, *a, colours)))
+
+    todo = [j for j in jobs if sigs.get(j[0]) != j[1] or not j[2].exists()]
+
+    def work(job):
+        _, _, target, compose = job
+        target.parent.mkdir(parents=True, exist_ok=True)
+        save_jpeg(compose(), target, THUMB_QUALITY, 0)
+
+    for job, _ in zip(todo, pmap(work, todo)):
+        sigs[job[0]] = job[1]
+    keep = {j[0] for j in jobs}
+    sigs = {k: v for k, v in sigs.items() if k in keep}
+    live = {out / j[0] for j in jobs if not j[0].startswith("/")}
+    for f in (out / ".thumbs" / COLLECTIONS_DIR).rglob("*.jpg") if (out / ".thumbs" / COLLECTIONS_DIR).is_dir() else []:
+        if f not in live:
+            f.unlink()
+    tmp = sig_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(sigs, ensure_ascii=False, indent=0) + "\n")
+    os.replace(tmp, sig_path)
+    cj = out / "collections.json"
+    tmp = cj.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"kinds": kinds}, ensure_ascii=False) + "\n")
+    os.replace(tmp, cj)
+    if todo:
+        print(f"{len(todo)} gallery previews composed", flush=True)
+    return len(todo)
+
+
 # Paintings processed concurrently. The GPU work is serialised in the model server;
 # the rest (decoding huge scans, LANCZOS resizes, JPEG encoding) is PIL, which
 # releases the GIL, so threads overlap it with the next painting's saliency.
@@ -1104,6 +1391,7 @@ def build(args) -> int:
         args.out.mkdir(parents=True, exist_ok=True)
         save_index(index_path, index)
     ensure_outputs(args.out, index, size, sizes, fresh)  # after dropping entries whose source is gone
+    ensure_gallery(args.out, index)
     pruned = prune(args.out, index)
     print(f"{changed} changed, {pruned} stale files pruned, {len(index)} wallpapers in {args.out}")
     return 0
@@ -1173,7 +1461,7 @@ def prune(out: Path, index: dict[str, Entry]) -> int:
     keep = set()
     for e in index.values():
         keep.add(out / e.path)
-        keep.update(stem_dir(out, ".thumbs", e.path) / f"{v}.jpg" for v in [*VARIANTS, "tile"])
+        keep.update(stem_dir(out, ".thumbs", e.path) / f"{v}.jpg" for v in [*VARIANTS, "main", "tile", "card"])
         keep.update(stem_dir(out, ".variants", e.path) / f"{v}.jpg" for v in VARIANTS)
     n = 0
     # Only generated trees: originals/ (and anything else under OUT) is never touched.
@@ -1181,6 +1469,9 @@ def prune(out: Path, index: dict[str, Entry]) -> int:
         if not top.is_dir():
             continue
         for f in top.rglob("*.jpg"):
+            if top.name == ".thumbs" and f.is_relative_to(top / COLLECTIONS_DIR):
+                continue  # ensure_gallery owns these
+
             # .screens/<W>x<H>/<rel> lives as long as the wallpaper at <rel> does
             mirror = out / Path(*f.relative_to(top).parts[1:]) if top.name == SCREENS else f
             if mirror not in keep:
@@ -1390,8 +1681,26 @@ def sync_screens(args) -> int:
 #   time_of_day  pick paintings whose mood fits the hour (TIME_MOODS)
 #   spread       skip paintings too similar to the last few shown
 #   accent       window borders take a colour from the wallpaper (off restores)
+#   interval     how often the auto-cycle timer fires (a drop-in on wallpaper-cycle.timer)
 CYCLE = STATE / "cycle.json"
-CYCLE_DEFAULTS = {"pool": "favorites", "time_of_day": False, "spread": False, "accent": False}
+CYCLE_DEFAULTS = {"pool": "favorites", "time_of_day": False, "spread": False, "accent": False,
+                  "interval": "5min"}
+INTERVALS = ["1min", "2min", "5min", "10min", "15min", "30min", "1h", "3h"]
+TIMER_DROPIN = HOME / ".config/systemd/user/wallpaper-cycle.timer.d/interval.conf"
+
+
+def set_interval(span: str) -> None:
+    """Point wallpaper-cycle.timer at `span` (generated drop-in, not in dotfiles) and
+    restart it if it runs, so the next change is one interval from now."""
+    TIMER_DROPIN.parent.mkdir(parents=True, exist_ok=True)
+    accuracy = "5s" if span in ("1min", "2min") else "30s"
+    TIMER_DROPIN.write_text(
+        "# Written by `wallpaper-crop --cycle interval=…` (picker Settings → Change every).\n"
+        f"[Timer]\nOnActiveSec=\nOnActiveSec={span}\nOnUnitActiveSec=\nOnUnitActiveSec={span}\n"
+        f"AccuracySec={accuracy}\n")
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    if subprocess.run(["systemctl", "--user", "is-active", "--quiet", "wallpaper-cycle.timer"]).returncode == 0:
+        subprocess.run(["systemctl", "--user", "restart", "wallpaper-cycle.timer"], check=False)
 TIME_MOODS = [  # (from hour, to hour, name, moods that fit)
     (5, 11, "morning", {"Sunrise", "Golden light", "Daylight", "Mist"}),
     (11, 17, "day", {"Daylight", "Serene", "Golden light"}),
@@ -1591,12 +1900,17 @@ def set_cycle(arg: str) -> int:
         if value not in ("favorites", "all"):
             sys.exit("pool: favorites or all")
         state["pool"] = value
+    elif key == "interval":
+        if value not in INTERVALS:
+            sys.exit(f"interval: one of {', '.join(INTERVALS)}")
+        state["interval"] = value
+        set_interval(value)
     elif key in ("time_of_day", "spread", "accent"):
         if value and value not in ("on", "off", "true", "false", "1", "0"):
             sys.exit(f"{key}: on or off")
         state[key] = (value in ("on", "true", "1")) if value else not state[key]
     else:
-        sys.exit("--cycle: pool[=favorites|all], time-of-day, spread or accent[=on|off]")
+        sys.exit("--cycle: pool[=favorites|all], interval=SPAN, time-of-day, spread or accent[=on|off]")
     write_cycle(state)
     if key == "accent":
         if state["accent"]:

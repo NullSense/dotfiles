@@ -1,10 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- A tile in the wallpaper picker grids (painting, collection, shortcut or fit; [columns] in
-     walker's config.toml): its smart-crop tile.jpg (the entry's Icon, a 640x360
-     file walker loads into the GtkPicture) over title and artist. The same file
-     serves every picker grid: the other item_menus-*_grid.xml are links
-     to it. Needs the patched walker (~/.dotfiles/patches/walker/0002-*), which
-     reads per-provider grid templates. -->
+<!-- One row of the wallpaper picker's list (painting, collection, kind, shortcut
+     or fit): a 16:9 thumbnail (the entry's Icon: the painting's 640x360 tile.jpg
+     or a fit's preview, loaded by walker into the GtkPicture) beside title and
+     subtitle. The same file serves every picker list: the other
+     item_menus-wallpaper*.xml are links to it. -->
 <interface>
   <requires lib="gtk" version="4.0"></requires>
   <object class="GtkBox" id="ItemBox">
@@ -12,18 +11,20 @@
       <class name="item-box"></class>
       <class name="tile"></class>
     </style>
-    <property name="orientation">vertical</property>
-    <property name="spacing">6</property>
+    <property name="orientation">horizontal</property>
+    <property name="spacing">14</property>
     <child>
       <object class="GtkPicture" id="ItemImage">
         <style>
           <class name="item-image"></class>
         </style>
-        <!-- cover, fixed 16:9 height so rows don't jump while tiles load -->
+        <!-- fixed size so rows don't jump while thumbnails load -->
         <property name="content-fit">cover</property>
         <property name="can-shrink">true</property>
-        <property name="height-request">124</property>
-        <property name="hexpand">true</property>
+        <property name="width-request">160</property>
+        <property name="height-request">90</property>
+        <property name="hexpand">false</property>
+        <property name="valign">center</property>
       </object>
     </child>
     <child>
@@ -32,6 +33,8 @@
           <class name="item-text-box"></class>
         </style>
         <property name="orientation">vertical</property>
+        <property name="valign">center</property>
+        <property name="hexpand">true</property>
         <property name="spacing">0</property>
         <child>
           <object class="GtkLabel" id="ItemText">

@@ -22,36 +22,29 @@
   border: 2px solid @border;
 }
 
-/* Painting grids (item_menus-*_grid.xml): 2 columns of 16:9 tiles beside the
-   big preview. */
-.grid child {
-  padding: 6px;
-  margin: 2px;
+/* Picker list rows (item_menus-wallpaper*.xml): thumbnail + title/subtitle. */
+.item-box.tile {
+  padding: 6px 8px;
 }
 
-.grid .item-box.tile {
-  padding: 0;
-}
-
-.grid .item-image {
+.tile .item-image {
   margin: 0;
   border-radius: 3px;
 }
 
-.grid child:selected {
-  background: alpha(@text, 0.12);
-  box-shadow: inset 0 0 0 2px @border;
+.tile .item-text-box {
+  padding: 0;
 }
 
-.grid .item-text-box {
-  padding: 2px 2px 0;
+.tile .item-text {
+  font-size: 15px;
 }
 
-.grid .item-text {
-  font-size: 14px;
+.tile .item-subtext {
+  font-size: 12px;
+  margin-top: 3px;
 }
 
-.grid .item-subtext {
-  font-size: 11px;
-  margin-top: 1px;
+child:selected .item-box.tile {
+  box-shadow: inset 3px 0 0 0 @border;
 }

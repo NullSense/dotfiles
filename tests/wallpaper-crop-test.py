@@ -139,9 +139,9 @@ def test_every_output_is_one_step_from_the_source(tmp: Path) -> None:
         wc.render_outputs(src, e, outs)
     finally:
         wc.resample = real
-    # 3 wallpaper renders + 3 previews + the grid tile (no gallery-card parts)
-    assert len(calls) == len(outs) == 3 + 3 + 1
-    assert [o.path.name for o in outs][-1] == "tile.jpg" and outs[-1].size == wc.TILE
+    # 3 wallpaper renders + 3 previews + the gallery parts (card main, tile)
+    assert len(calls) == len(outs) == 3 + 3 + 2
+    assert [o.path.name for o in outs][-2:] == ["main.jpg", "tile.jpg"] and outs[-1].size == wc.TILE
     for o in outs:
         assert Image.open(o.path).size == o.size, o
     assert calls[0] == ((0.0, 312.0, 6000.0, 3687.0), (3840, 2160))
@@ -265,6 +265,26 @@ def test_preferred_fit(tmp: Path) -> None:
     assert fits == {"/s/W.jpg": "closer", "/s/S.jpg": "closest"}
     assert wc.preferred_fit(wide, fits) == "closer"
     assert wc.preferred_fit(square, fits) == "full"
+
+
+def test_collections(tmp: Path) -> None:
+    """Collections: 2+ paintings per value, biggest first, members most typical first
+    (closest to the members' mean embedding); "Unclassified"/"Undated" are not collections."""
+    def e(src, artist, year, mood, mv="[]"):
+        return wc.Entry(f"crops/{src}.jpg", artist, src, year, 4, 3, "{}", src, "1:1", movement=mv,
+                        tags=json.dumps({"mood": mood}))
+    index = {x.source: x for x in [
+        e("a", "Cole", "1836", ["Storm"]), e("b", "Cole", "1840", ["Storm"]),
+        e("c", "Cole", "", ["Storm"], '["Unclassified"]'), e("d", "Turner", "1812", ["Night"])]}
+    store = wc.Embeddings(tmp / "e.npz")
+    for s, v in {"a": [1, 0], "b": [1, 0.1], "c": [0, 1], "d": [1, 1]}.items():
+        store.put(s, "1:1", np.array(v + [0] * 1022, dtype=np.float32) / np.linalg.norm(v))
+    kinds = {k["key"]: k for k in wc.collections(index, store)}
+    assert [c["value"] for c in kinds["artist"]["collections"]] == ["Cole"], "Turner has one painting"
+    assert kinds["artist"]["collections"][0]["members"][-1] == "c", "least typical last"
+    assert "movement" not in kinds, "Unclassified only"
+    assert [c["value"] for c in kinds["era"]["collections"]] == ["1800–1849"]
+    assert kinds["mood"]["collections"][0]["count"] == 3
 
 
 def test_time_bands_cover_the_day() -> None:

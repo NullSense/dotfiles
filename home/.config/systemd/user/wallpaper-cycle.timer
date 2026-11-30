@@ -5,7 +5,8 @@ After=graphical-session.target
 
 [Timer]
 # First change 5 min after login (the login wallpaper stays put), then every
-# 5 min. Change the interval with `systemctl --user edit wallpaper-cycle.timer`.
+# 5 min. The picker (Settings → Change every) overrides the interval with a
+# generated drop-in, wallpaper-cycle.timer.d/interval.conf (wallpaper-crop --cycle).
 OnActiveSec=5min
 OnUnitActiveSec=5min
 AccuracySec=1min

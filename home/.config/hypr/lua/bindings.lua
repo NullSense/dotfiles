@@ -25,6 +25,13 @@ hl.bind(mod .. " + d", hl.dsp.exec_cmd("omarchy-launch-walker"), { description =
 hl.bind(mod .. " + SHIFT + d", hl.dsp.exec_cmd("omarchy-launch-walker -m runner"), { description = "Run command" })
 hl.bind(mod .. " + Tab", hl.dsp.exec_cmd("omarchy-launch-walker -m windows"), { description = "Window switcher" })
 
+-- Wallpaper picker — replaces omarchy's SUPER+CTRL+SPACE "Theme background menu"
+-- (omarchy/binds_utilities.lua) with the browsable hub over the smart-cropped
+-- library (~/.local/bin/wallpaper-picker; omarchy Style → Background still
+-- reaches the flat list).
+hl.unbind("SUPER + CTRL + SPACE")
+hl.bind("SUPER + CTRL + SPACE", hl.dsp.exec_cmd("wallpaper-picker"), { description = "Wallpaper picker" })
+
 -- Bitwarden — omarchy has no direct equivalent; keep our walker-rbw wrapper.
 -- (rbw = command-line Bitwarden client; walker-rbw is a custom picker that
 -- lists vault entries via walker --dmenu, then offers a per-entry action

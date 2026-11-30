@@ -31,11 +31,6 @@ hl.bind(mod .. " + Tab", hl.dsp.exec_cmd("omarchy-launch-walker -m windows"), { 
 -- reaches the flat list).
 hl.unbind("SUPER + CTRL + SPACE")
 hl.bind("SUPER + CTRL + SPACE", hl.dsp.exec_cmd("wallpaper-picker"), { description = "Wallpaper picker" })
--- Next wallpaper: the auto-cycle's own unit (cycle pool and modes from the picker's
--- Settings), so a manual change also restarts the cycle countdown. SUPER+CTRL+SHIFT+SPACE
--- is omarchy's Theme menu.
-hl.bind("SUPER + CTRL + ALT + SPACE", hl.dsp.exec_cmd("systemctl --user start --no-block wallpaper-cycle.service"),
-  { description = "Next wallpaper" })
 
 -- Bitwarden — omarchy has no direct equivalent; keep our walker-rbw wrapper.
 -- (rbw = command-line Bitwarden client; walker-rbw is a custom picker that

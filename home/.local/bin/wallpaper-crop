@@ -13,6 +13,8 @@
 #   "regex",
 #   "tqdm",
 #   "rapidocr==3.*",
+#   "transformers==4.57.*",
+#   "opencv-python-headless",
 #   "onnxruntime",
 #   "deepgaze-pytorch @ git+https://github.com/matthias-k/DeepGaze@c7db17e2d1d7ea6468ffdee2cfaddf141095dcff",
 #   "clip @ git+https://github.com/openai/CLIP@d05afc436d78f1c48dc0dbf8e5980a9d471f35f6",
@@ -180,29 +182,41 @@ def device() -> str:
     return want or ("cuda" if torch.cuda.is_available() else "cpu")
 
 
+# Subject/mood tagger: Mistral Multimodal Embed ("Clipstral", 1.24B, Apache-2.0).
+# Benchmarked 2026-11-30 against CLIP RN50x64, EmbeddingGemma 2 and Nemotron 3.5
+# on 206 paintings (museum "depicts" terms as subject ground truth, blind mood
+# judging): subject mAP 0.27 → 0.35 over CLIP, best mood score, 26 ms/image,
+# 2.6 GB VRAM in process. Same prompt and library-relative labelling as before.
+CLIPSTRAL_REPO = "mistralai/Mistral-Multimodal-Embed-1B"
+CLIPSTRAL_REV = "4d0e936674cff0439f1727058fcf98fc15066090"  # 2026-11-30 release
+TAGGER_ID = f"clipstral@{CLIPSTRAL_REV[:12]}"  # stored with the tags; a change re-tags all
+
+
 class Tagger:
-    """CLIP similarity of a painting to every subject/mood prompt. RN50x64 is
-    the CLIP model DeepGaze MSDB already downloads, so no extra weights.
-    Labels are assigned library-relative in `label_library`."""
+    """Similarity of a painting to every subject/mood prompt (native aspect
+    ratio, long side 448 — the checkpoint default). Labels are assigned
+    library-relative in `label_library`."""
 
     def __init__(self) -> None:
-        import clip
         import torch
-        self.torch = torch
-        self.device = device()
-        self.model, self.preprocess = clip.load("RN50x64", device=self.device)
+        from transformers import AutoImageProcessor, AutoModel, AutoTokenizer
+        self.torch, self.device = torch, device()
+        self.dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
+        kw = dict(revision=CLIPSTRAL_REV, trust_remote_code=True)
+        self.model = AutoModel.from_pretrained(CLIPSTRAL_REPO, dtype=self.dtype, **kw).eval().to(self.device)
+        self.processor = AutoImageProcessor.from_pretrained(CLIPSTRAL_REPO, **kw)
+        tok = AutoTokenizer.from_pretrained(CLIPSTRAL_REPO, **kw)
         vocab = {**SUBJECTS, **MOODS}
-        with torch.inference_mode():
-            tokens = clip.tokenize([f"a painting of {p}" for p in vocab.values()]).to(self.device)
-            t = self.model.encode_text(tokens).float()
+        t = tok([f"a painting of {p}" for p in vocab.values()], padding=True, return_tensors="pt")
+        with torch.inference_mode():  # outputs are L2-normalised
+            self.text = self.model.get_text_features(t.input_ids.to(self.device), t.attention_mask.to(self.device))
         self.labels = list(vocab)
-        self.text = t / t.norm(dim=-1, keepdim=True)
 
     def similarities(self, img: Image.Image) -> dict[str, float]:
+        pv = [p.to(self.device, self.dtype) for p in self.processor([img.convert("RGB")])["pixel_values"]]
         with self.torch.inference_mode():
-            f = self.model.encode_image(self.preprocess(img).unsqueeze(0).to(self.device)).float()
-            f = f / f.norm(dim=-1, keepdim=True)
-            sims = (f @ self.text.T)[0].cpu().numpy()
+            f = self.model.get_image_features(pv)
+            sims = (f @ self.text.T)[0].float().cpu().numpy()
         return {label: round(float(v), 4) for label, v in zip(self.labels, sims)}
 
 
@@ -230,7 +244,10 @@ PALETTE = {  # label: (stat, percentile, side)
 
 
 def label_library(index: dict[str, "Entry"]) -> None:
-    rows = [(e, json.loads(e.tags)) for e in index.values() if e.tags]
+    # Only rows scored by the current tagger: similarities from different
+    # models aren't comparable, and z-scores are taken across the library.
+    rows = [(e, t) for e in index.values() if e.tags
+            for t in [json.loads(e.tags)] if t.get("model") == TAGGER_ID]
     if not rows:
         return
     labels = list(SUBJECTS) + list(MOODS)
@@ -726,13 +743,13 @@ def enrich(out: Path, index: dict[str, Entry]) -> int:
         if (e.movement, e.genre) != (mv, gn):
             e.movement, e.genre = mv, gn
             n += 1
-        if e.tags and '"clip"' in e.tags:
+        if e.tags and json.loads(e.tags).get("model") == TAGGER_ID:
             continue
         tagger = tagger or Tagger()
         src = ImageOps.exif_transpose(Image.open(e.source)).convert("RGB")
         src.thumbnail((1024, 1024))
-        e.tags = json.dumps({"clip": tagger.similarities(src), "stats": colour_stats(src)},
-                            separators=(",", ":"))
+        e.tags = json.dumps({"model": TAGGER_ID, "clip": tagger.similarities(src),
+                             "stats": colour_stats(src)}, separators=(",", ":"))
         n += 1
     before = {k: e.tags for k, e in index.items()}
     label_library(index)

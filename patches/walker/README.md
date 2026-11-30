@@ -45,6 +45,13 @@ A theme can add the `native-image-preview` class to `PreviewStack`. Walker loads
 the file directly into a scale-down GtkPicture. The overlay keeps a HiDPI
 texture's natural size from expanding the logical preview box.
 
+## 0006: use the active theme's preview and Elephant status
+
+Walker builds the preview pane from the active theme's `preview.xml`. A malformed
+template falls back to the built-in one. Each launcher opening also refreshes the
+connection hint, so switching to another theme after Elephant connects leaves the
+full width available for the list and preview.
+
 ## Install
 
 Installed as `~/.local/bin/walker` (ahead of `/usr/bin/walker` from walker-bin
@@ -59,7 +66,8 @@ After a walker-bin upgrade, rebuild against the new tag (or delete
     git clone --depth 1 --branch v<version> https://github.com/abenz1267/walker.git "$root/walker"
     # the series, in order (named, not globbed: superseded patch files may linger here)
     for p in 0001-keep-selection-on-async-reload 0002-reachable-hints-and-back-navigation-cursor \
-             0003-esc-follows-navigation-history 0004-hold-activations-while-querying 0005-native-image-preview; do
+             0003-esc-follows-navigation-history 0004-hold-activations-while-querying \
+             0005-native-image-preview 0006-load-theme-preview-and-refresh-status; do
       git -C "$root/walker" apply ~/.dotfiles/patches/walker/$p.patch
     done
     CARGO_TARGET_DIR="$root/target" cargo build --release --locked --manifest-path "$root/walker/Cargo.toml"

@@ -1,0 +1,35 @@
+diff --git a/src/main.rs b/src/main.rs
+index a2685f8..abb44ca 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -655,6 +655,7 @@ fn activate(app: &Application) {
+
+     with_window(|w| {
+         setup_css(get_theme());
++        w.elephant_hint.set_visible(!is_dmenu() && !is_connected() && has_elephant());
+
+         if let Some(input) = &w.input {
+             if cfg.resume_last_query && !is_dmenu() {
+diff --git a/src/ui/window.rs b/src/ui/window.rs
+index a92fdae..be3caeb 100644
+--- a/src/ui/window.rs
++++ b/src/ui/window.rs
+@@ -1220,9 +1220,15 @@ pub fn handle_preview() {
+         let builder = {
+             let mut preview_builder = w.preview_builder.borrow_mut();
+             if preview_builder.is_none() {
+-                let builder = Builder::new();
+-                let _ = builder
+-                    .add_from_string(include_str!("../../resources/themes/default/preview.xml"));
++                let builder = with_themes(|themes| {
++                    let theme = themes.get(&get_theme()).or_else(|| themes.get("default"))?;
++                    let builder = Builder::new();
++                    builder.add_from_string(&theme.preview).ok()?;
++                    Some(builder)
++                })
++                .unwrap_or_else(|| {
++                    Builder::from_string(include_str!("../../resources/themes/default/preview.xml"))
++                });
+                 *preview_builder = Some(builder);
+             }
+             preview_builder.as_ref().unwrap().clone()

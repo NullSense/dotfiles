@@ -51,7 +51,11 @@ After a walker-bin upgrade, rebuild against the new tag (or delete
 
     root=$(agent-clean claim --project walker --task patch)
     git clone --depth 1 --branch v<version> https://github.com/abenz1267/walker.git "$root/walker"
-    for p in ~/.dotfiles/patches/walker/0*.patch; do git -C "$root/walker" apply "$p"; done
+    # the series, in order (named, not globbed: superseded patch files may linger here)
+    for p in 0001-keep-selection-on-async-reload 0002-reachable-hints-and-back-navigation-cursor \
+             0003-esc-follows-navigation-history 0004-hold-activations-while-querying; do
+      git -C "$root/walker" apply ~/.dotfiles/patches/walker/$p.patch
+    done
     CARGO_TARGET_DIR="$root/target" cargo build --release --locked --manifest-path "$root/walker/Cargo.toml"
     install -m755 "$root/target/release/walker" ~/.local/bin/walker
     systemctl --user daemon-reload && systemctl --user restart app-walker@autostart.service

@@ -10,7 +10,12 @@
 -- Navigation (each level keeps the big preview):
 --   wallpaperHome ─┬─ facet kinds ─→ wallpaperFacet ─→ wallpaperWorks ─→ wallpaperWorksFit
 --                  └─ all/favorites/recent ─→ wallpaperList ─→ wallpaperListFit
--- A submenu learns what was picked from lastMenuValue(<parent menu>).
+--   every fit menu ─→ "More like this" ─→ <fit>Similar… e.g. wallpaperListSimilar ─→ wallpaperListSimilarFit
+-- A submenu learns what was picked from lastMenuValue(<parent menu>), so each
+-- parent has its own similar/fit pair (wallpaper_*_similar*.lua).
+-- Painting lists preview each painting's gallery card (.thumbs/…/card.jpg:
+-- the smart crop, its 4 nearest paintings and a caption); fit menus preview the
+-- plain 2560x1440 render of each option.
 
 local M = {}
 
@@ -63,6 +68,7 @@ function M.read_index()
       row.movements = decode(row.movement, {})
       row.genres = decode(row.genre, {})
       row.info = decode(row.meta, {})
+      row.near = decode(row.similar, {})
       row.stem = row.path:gsub("%.jpg$", "")
       table.insert(rows, row)
     end
@@ -86,6 +92,31 @@ function M.read_list(name)
   return items, seen
 end
 
+function M.exists(path)
+  local fh = io.open(path, "r")
+  if fh then
+    fh:close()
+    return true
+  end
+  return false
+end
+
+-- Cycle modes (wallpaper-crop --cycle; ~/.local/state/wallpaper/cycle.json).
+function M.read_cycle()
+  local d = { pool = "favorites", time_of_day = false, spread = false, accent = false }
+  local fh = io.open(M.state .. "/cycle.json", "r")
+  if fh then
+    local t = jsonDecode(fh:read("*a") or "") or {}
+    fh:close()
+    for k, _ in pairs(d) do
+      if t[k] ~= nil then
+        d[k] = t[k]
+      end
+    end
+  end
+  return d
+end
+
 function M.current()
   local p = io.popen("readlink -f " .. M.sh(M.home .. "/.config/omarchy/current/background") .. " 2>/dev/null")
   local target = p and p:read("*l") or ""
@@ -100,13 +131,23 @@ function M.is_current(row, current)
     or current:sub(1, #M.lib + 11 + #row.stem) == M.lib .. "/.variants/" .. row.stem
 end
 
--- Preview image for a variant. The smart crop's preview is the wallpaper file
--- itself (full resolution); other variants have 2560x1440 previews.
+-- Preview image for a variant: its own 2560x1440 render (the pane's pixel size).
+-- Until a build has rendered the smart one, the wallpaper file stands in.
 function M.thumb(row, variant)
-  if variant == nil or variant == "smart" then
+  local p = M.lib .. "/.thumbs/" .. row.stem .. "/" .. (variant or "smart") .. ".jpg"
+  if (variant == nil or variant == "smart") and not M.exists(p) then
     return M.lib .. "/" .. row.path
   end
-  return M.lib .. "/.thumbs/" .. row.stem .. "/" .. variant .. ".jpg"
+  return p
+end
+
+-- Gallery card for painting lists (falls back to the plain preview).
+function M.card(row)
+  local p = M.lib .. "/.thumbs/" .. row.stem .. "/card.jpg"
+  if M.exists(p) then
+    return p
+  end
+  return M.thumb(row)
 end
 
 -- Era bucket from the year text ("c. 1876–1877" → "1850–1899").
@@ -364,7 +405,7 @@ function M.painting_entry(r, current, favs, fit_menu)
     Subtext = table.concat(meta, "  ·  "),
     Value = r.source,
     Keywords = keywords(r),
-    Preview = M.thumb(r),
+    Preview = M.card(r),
     PreviewType = "file",
     SubMenu = fit_menu,
     Actions = { favorite = "wallpaper-crop --fav " .. M.sh(r.source) },
@@ -401,14 +442,18 @@ local VARIANTS = {
   { "full", "Full painting", "uncropped, bars in the painting's own edge colour" },
 }
 
-function M.fit_entries(source)
-  local row
-  for _, r in ipairs(M.read_index()) do
+local function find(rows, source)
+  for _, r in ipairs(rows) do
     if r.source == source then
-      row = r
-      break
+      return r
     end
   end
+end
+
+-- Fit options for the painting `source`; with `similar_menu`, a last entry
+-- opens that menu with the paintings most like this one.
+function M.fit_entries(source, similar_menu)
+  local row = find(M.read_index(), source)
   if not row then
     return { { Text = "Pick a painting first", Subtext = "Escape to go back" } }
   end
@@ -428,7 +473,37 @@ function M.fit_entries(source)
       })
     end
   end
+  if similar_menu and #row.near > 0 then
+    table.insert(entries, {
+      Text = "󰋩  More like this",
+      Subtext = #row.near .. " most similar paintings in the library  ·  each opens its own fit options",
+      Value = row.source,
+      SubMenu = similar_menu,
+      Preview = M.card(row),
+      PreviewType = "file",
+    })
+  end
   return entries
+end
+
+-- The paintings most similar to `source` (nearest first), each opening `fit_menu`.
+function M.similar_entries(source, fit_menu, query)
+  local rows = M.read_index()
+  local row = find(rows, source)
+  if not row then
+    return { { Text = "Pick a painting first", Subtext = "Escape to go back" } }
+  end
+  local by_source = {}
+  for _, r in ipairs(rows) do
+    by_source[r.source] = r
+  end
+  local near = {}
+  for _, s in ipairs(row.near) do
+    if by_source[s] then
+      table.insert(near, by_source[s])
+    end
+  end
+  return M.painting_entries(near, fit_menu, query)
 end
 
 return M

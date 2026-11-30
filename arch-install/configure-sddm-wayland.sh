@@ -31,12 +31,22 @@ pacman -Q layer-shell-qt >/dev/null 2>&1 || {
   exit 1
 }
 
+owner="$(stat -c %U "$owner_home"):$(stat -c %G "$owner_home")"
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
 install -d -m 0755 "$theme_dir"
 cp -a "$source_theme"/. "$theme_dir"/
 install -m 0644 "$background" "$theme_dir/Backgrounds/nullsense-lockscreen.jpg"
 # Owned by the desktop user so sddm-background-sync.{path,service} (systemd --user)
 # can keep it in sync with the omarchy wallpaper without root.
-chown "$(stat -c %U "$owner_home"):$(stat -c %G "$owner_home")" "$theme_dir/Backgrounds/nullsense-lockscreen.jpg"
+chown "$owner" "$theme_dir/Backgrounds/nullsense-lockscreen.jpg"
+# Per-screen login backgrounds: the patched Main.qml shows
+# Backgrounds/nullsense/<W>x<H>.jpg on each screen (its physical pixel size) and
+# falls back to nullsense-lockscreen.jpg. wallpaper-sync (`wallpaper-crop
+# --sync-screens`) writes those renders, so the directory is the user's too.
+# cp -a above restored the upstream Main.qml, so the patch always applies.
+patch -p1 -d "$theme_dir" < "$script_dir/sddm/nullsense-per-screen-background.patch"
+install -d -m 0755 -o "${owner%%:*}" -g "${owner##*:}" "$theme_dir/Backgrounds/nullsense"
 cp "$theme_dir/Themes/astronaut.conf" "$theme_dir/Themes/nullsense-gruvbox.conf"
 
 sed -i \

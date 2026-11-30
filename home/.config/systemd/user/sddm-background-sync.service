@@ -8,6 +8,8 @@ Before=graphical-session-pre.target
 [Service]
 Type=oneshot
 ExecStart=%h/.local/bin/wallpaper-sync
+# wallpaper-crop (per-monitor copies) runs under uv, which lives in the proto shims.
+Environment=PATH=%h/.local/share/proto/shims:%h/.local/bin:/usr/local/bin:/usr/bin
 
 [Install]
 WantedBy=graphical-session-pre.target

@@ -3,8 +3,9 @@
 # requires-python = ">=3.12,<3.13"
 # dependencies = ["numpy", "pillow"]
 # ///
-"""wallpaper-crop library bookkeeping: departed sources, the embeddings store and the
-served-saliency decoding. No model server needed (Vision.post is stubbed)."""
+"""wallpaper-crop: library bookkeeping (departed sources, embeddings store, served-saliency
+decoding), the linear-light resampler, monitor detection, per-monitor outputs, neighbours,
+cycle-mode selection and the accent colour. No model server or Hyprland needed."""
 import sys
 sys.dont_write_bytecode = True
 import base64
@@ -85,8 +86,169 @@ def test_saliency_decodes_log_density() -> None:
     assert np.allclose(p, np.arange(1, 13).reshape(3, 4) / 78)
 
 
+def test_linear_light_resample() -> None:
+    """Flat colours survive the sRGB→linear→sRGB round trip; detail averages in LINEAR light
+    (1-px black/white stripes halved → 50% linear = sRGB 188, not the gamma-space 128)."""
+    from PIL import Image
+    flat = Image.new("RGB", (300, 200), (200, 120, 37))
+    out = np.asarray(wc.resample(flat, (0, 0, 300, 200), (90, 60))).astype(int)
+    assert np.abs(out - [200, 120, 37]).max() <= 1
+    stripes = np.zeros((64, 64, 3), np.uint8)
+    stripes[:, ::2] = 255
+    half = np.asarray(wc.resample(Image.fromarray(stripes), (0, 0, 64, 64), (32, 32)))
+    assert abs(int(half[16, 8:24].mean()) - 188) <= 2, half[16, 8:24].mean()
+
+
+def test_resample_strips_match_one_pass() -> None:
+    """Strip processing (bounded memory on gigapixel scans) equals a single full-frame pass,
+    for a box that is fractional and off-centre."""
+    from PIL import Image
+    rng = np.random.default_rng(1)
+    src = Image.fromarray(rng.integers(0, 256, (400, 530, 3), dtype=np.uint8))
+    box = (17.5, 33.25, 497.0, 303.0)
+    one = np.asarray(wc.resample(src, box, (160, 90))).astype(int)
+    saved = wc.STRIP_PIXELS
+    try:
+        wc.STRIP_PIXELS = 1  # forces the minimum strip (8 output rows)
+        many = np.asarray(wc.resample(src, box, (160, 90))).astype(int)
+    finally:
+        wc.STRIP_PIXELS = saved
+    assert np.abs(one - many).max() <= 1
+
+
+def test_every_output_is_one_step_from_the_source(tmp: Path) -> None:
+    """No chained resize: every rendered output is resampled straight from the source image,
+    with the variant's window (or the whole painting for `full`) as the box."""
+    from PIL import Image
+    src = Image.new("RGB", (6000, 4000), (90, 60, 30))
+    plan = {"smart": {"box": [0, 312, 6000, 3687], "kept": 0.9},
+            "closer": {"box": [450, 500, 5550, 3369], "kept": 0.8},
+            "full": {"box": [0, 0, 6000, 4000], "kept": 1.0}}
+    e = wc.Entry("crops/A/T.jpg", "A", "T", "", 6000, 4000, json.dumps(plan), "/s/T.jpg", "1:1")
+    calls = []
+    real = wc.resample
+
+    def spy(img, box, size):
+        assert img is src, "resampled from something other than the source"
+        calls.append((tuple(box), size))
+        return real(img, box, size)
+    wc.resample = spy
+    try:
+        outs = wc.wall_outputs(tmp, e, "smart", (3840, 2160), [(2560, 1440), (1440, 2560)]) \
+            + wc.preview_outputs(tmp, e)
+        wc.render_outputs(src, e, outs)
+    finally:
+        wc.resample = real
+    assert len(calls) == len(outs) == 3 + 5
+    for o in outs:
+        assert Image.open(o.path).size == o.size, o
+    assert calls[0] == ((0.0, 312.0, 6000.0, 3687.0), (3840, 2160))
+    portrait = calls[2][0]  # 1440x2560 monitor: a centred 9:16 window of the smart box
+    assert abs((portrait[2] - portrait[0]) / (portrait[3] - portrait[1]) - 1440 / 2560) < 1e-6
+    assert calls[[o.variant for o in outs].index("full")][0] == (0.0, 0.0, 6000.0, 4000.0)
+
+
+def test_small_sources_share_the_base_file(tmp: Path) -> None:
+    """Never upscale: a window narrower than a monitor is shown at native resolution, so that
+    monitor uses the base file instead of a duplicate render; wider ones get their own."""
+    def entry(w):
+        h = round(w * 9 / 16)
+        plan = {"smart": {"box": [0, 0, w, h], "kept": 1.0}}
+        return wc.Entry("crops/A/T.jpg", "A", "T", "", w, h, json.dumps(plan), "/s", "1:1")
+    base, qhd = (3840, 2160), (2560, 1440)
+    assert wc.screen_file(tmp, entry(2000), "smart", base, qhd) == tmp / "crops/A/T.jpg"
+    assert wc.screen_file(tmp, entry(3000), "smart", base, qhd) == tmp / ".screens/2560x1440/crops/A/T.jpg"
+    assert wc.screen_file(tmp, entry(3000), "smart", base, base) == tmp / "crops/A/T.jpg"
+    assert [o.size for o in wc.wall_outputs(tmp, entry(2000), "smart", base, [base, qhd])] == [base]
+
+
+def test_monitor_sizes_swap_for_rotation() -> None:
+    mons = [{"name": "DP-1", "width": 3840, "height": 2160, "transform": 0},
+            {"name": "DP-2", "width": 2560, "height": 1440, "transform": 1},
+            {"name": "DP-3", "width": 1920, "height": 1080, "transform": 7},
+            {"name": "DP-4", "width": 1920, "height": 1200, "transform": 2},
+            {"name": "HDMI-A-1", "width": 1920, "height": 1080, "transform": 0, "disabled": True}]
+    assert wc.monitor_sizes(mons) == [("DP-1", 3840, 2160), ("DP-2", 1440, 2560),
+                                      ("DP-3", 1080, 1920), ("DP-4", 1920, 1200)]
+
+
+def test_neighbours() -> None:
+    v = np.array([[1, 0, 0], [0.9, 0.1, 0], [0, 1, 0], [0.5, 0.5, 0], [0, 0, 1]], np.float32)
+    near = wc.neighbours(["a", "b", "c", "d", "e"], v, k=3)
+    assert near["a"] == ["b", "d", "c"]
+    assert all(s not in near[s] for s in near), "a painting is not its own neighbour"
+    assert near["e"][:1] != ["e"] and len(near["e"]) == 3
+    assert wc.neighbours(["only"], v[:1]) == {"only": []}
+
+
+def test_time_of_day_pool() -> None:
+    pool = [f"p{i}" for i in range(10)]
+    moods = {f"p{i}": ["Night"] for i in range(7)} | {"p7": ["Sunrise"], "p8": ["Daylight"], "p9": []}
+    assert wc.time_pool(pool, moods, 23) == {f"p{i}" for i in range(7)}
+    assert wc.time_pool(pool, moods, 2) == {f"p{i}" for i in range(7)}, "night wraps past midnight"
+    assert wc.time_pool(pool, moods, 7) is None, "too few morning paintings: whole pool"
+
+
+def test_pick_next_bag_and_filters() -> None:
+    import random
+    rng = random.Random(0)
+    pool = ["a", "b", "c", "d"]
+    # plain bag: in order, never the current one, departed entries dropped
+    pick, bag = wc.pick_next(["x", "a", "b"], pool, rng, current="a")
+    assert (pick, bag) == ("b", ["a"])
+    # time of day: skip bag items that don't fit the hour
+    pick, bag = wc.pick_next(["a", "b", "c"], pool, rng, allowed={"c", "d"})
+    assert (pick, bag) == ("c", ["a", "b"])
+    # nothing fitting in the bag: a fitting repeat from the pool, bag untouched
+    pick, bag = wc.pick_next(["a", "b"], pool, rng, allowed={"d"})
+    assert (pick, bag) == ("d", ["a", "b"])
+    # spread: skip close ones; if everything is close, relax spread before time of day
+    pick, _ = wc.pick_next(["a", "b", "c"], pool, rng, too_close=lambda s: s in {"a", "b"})
+    assert pick == "c"
+    pick, _ = wc.pick_next(["a", "b"], pool, rng, allowed={"a", "b"}, too_close=lambda s: True)
+    assert pick == "a"
+    # empty bag refills with a shuffle of the whole pool
+    pick, bag = wc.pick_next([], pool, rng)
+    assert sorted([pick, *bag]) == pool
+
+
+def test_spread_filter() -> None:
+    v = {"a": np.array([1, 0], np.float16), "b": np.array([0.95, 0.3], np.float16),
+         "c": np.array([0, 1], np.float16)}
+    close = wc.spread_filter(v, ["a"], threshold=0.75)
+    assert close("b") and not close("c") and not close("unknown")
+    assert wc.spread_filter(v, []) is None
+
+
+def test_accent_colour() -> None:
+    bg = (29, 32, 33)
+    # a big dull brown and a smaller vivid blue: the blue wins, made legible on the dark theme
+    rgb = wc.pick_accent([((90, 70, 50), 0.7), ((30, 60, 160), 0.2), ((20, 20, 20), 0.1)], bg)
+    assert rgb[2] > rgb[0] and wc.wcag_contrast(rgb, bg) >= 4.5
+    grey = wc.pick_accent([((60, 60, 60), 1.0)], bg)  # nothing saturated: still legible
+    assert wc.wcag_contrast(grey, bg) >= 4.5
+    # Regression 2026-11-30: hl.config rejects hyprlang gradient strings ("rgba(…) 0deg");
+    # the saved theme colours must round-trip as a Lua {colors=…, angle=…} table.
+    one = wc.hypr_value("gradient data: ff83a598 0deg\nset: true\n")
+    assert one == {"colors": ["rgba(83a598ff)"], "angle": 0}
+    assert wc.lua_value(one) == '{colors={"rgba(83a598ff)"},angle=0}'
+    two = wc.hypr_value("gradient data: ff112233 80445566 45deg")
+    assert wc.lua_value(two) == '{colors={"rgba(112233ff)","rgba(44556680)"},angle=45}'
+    assert wc.lua_value("rgb(e9c896)") == '"rgb(e9c896)"'
+    assert wc.hypr_value("no such option") is None
+
+
+def test_hyprlock_blocks_copy_the_look() -> None:
+    conf = "general {\n}\nbackground {\n    monitor =\n    # note\n    color = $color\n" \
+           "    path = ~/x\n    blur_passes = 3\n}\nlabel {\n    monitor =\n}\n"
+    text = wc.hyprlock_backgrounds([("DP-1", 3840, 2160), ("DP-2", 2560, 1440)], conf)
+    assert text.count("background {") == 2 and "monitor = DP-2" in text
+    assert "current@DP-1.jpg" in text and "blur_passes = 3" in text and "color = $color" in text
+    assert "# note" not in text and "~/x" not in text
+
+
 def main() -> int:
-    tests = [test_replaced_extension_keeps_crop, test_embeddings_store, test_saliency_decodes_log_density]
+    tests = [v for k, v in list(globals().items()) if k.startswith("test_")]
     for t in tests:
         with tempfile.TemporaryDirectory() as d:
             args = [Path(d)] if t.__code__.co_argcount else []

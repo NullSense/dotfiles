@@ -9,5 +9,5 @@ FixedOrder = true
 local W = dofile(os.getenv("HOME") .. "/.config/elephant/wallpaper/lib.lua")
 
 function GetEntries()
-  return W.fit_entries(lastMenuValue("omarchyBackgroundSelector") or "")
+  return W.fit_entries(lastMenuValue("omarchyBackgroundSelector") or "", "wallpaperVariantsSimilar")
 end

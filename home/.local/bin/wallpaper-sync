@@ -9,9 +9,17 @@
 #   - link dangles  → re-point it at the last-good copy (and restart swaybg if a
 #                     session is running), so nothing ever shows black
 #
+# Then each monitor gets the same painting at its own resolution, from the
+# wallpaper library's per-monitor renders (`wallpaper-crop --sync-screens`):
+#   - $state_dir/current@<output>.jpg   hyprlock, per output (generated
+#     ~/.config/hypr/hyprlock-backgrounds.conf); `current` stays the catch-all
+#   - <sddm theme>/Backgrounds/nullsense/<W>x<H>.jpg   the login screen, picked
+#     per screen by the theme's Main.qml (falls back to nullsense-lockscreen.jpg)
+# If that step fails, every per-output copy gets the 4K copy, so lock screens
+# never show two different paintings.
+#
 # Callers: sddm-background-sync.path (wallpaper changed) and
 # sddm-background-sync.service at graphical-session-pre (every login).
-# hyprlock reads the state copy directly.
 set -eu
 
 link="$HOME/.config/omarchy/current/background"
@@ -45,4 +53,12 @@ fi
 
 if [ -w "$sddm" ] && ! cmp -s "$copy" "$sddm"; then
   cp -f "$copy" "$sddm"
+fi
+
+if ! wallpaper-crop --sync-screens; then
+  echo "wallpaper-sync: per-monitor copies failed; using the 4K copy on every output" >&2
+  for f in "$state_dir"/current@*.jpg; do
+    [ -e "$f" ] || continue
+    cmp -s "$copy" "$f" || { cp -f "$copy" "$f.tmp" && mv -f "$f.tmp" "$f"; }
+  done
 fi

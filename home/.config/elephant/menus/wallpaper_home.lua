@@ -32,24 +32,45 @@ function GetEntries()
     table.insert(entries, e)
   end
 
-  -- Auto-cycle (wallpaper-cycle.timer): shuffle bag over the favourites every
-  -- 5 min; desktop, lock screen and login all follow.
+  -- Auto-cycle (wallpaper-cycle.timer): every 5 min the next painting of a
+  -- shuffle bag over the cycle pool; desktop, lock screen and login all follow.
+  -- The cycle modes (wallpaper-crop --cycle, cycle.json) shape what comes next.
   local st = io.popen("systemctl --user is-active wallpaper-cycle.timer 2>/dev/null")
   local cycling = st and st:read("*l") == "active"
   if st then
     st:close()
   end
-  add({ Text = "󰒭  Next wallpaper", Subtext = "next painting from the favourites shuffle", Preview = cur_thumb,
+  local mode = W.read_cycle()
+  local pool = mode.pool == "all" and "the whole library" or "your favourites"
+  local active = W.push({}, mode.time_of_day and "time of day" or nil, mode.spread and "spread out" or nil,
+                        mode.accent and "theme accent" or nil)
+  local with = #active > 0 and ("  ·  " .. table.concat(active, ", ")) or ""
+  local function onoff(b) return b and "on" or "off" end
+  add({ Text = "󰒭  Next wallpaper", Subtext = "next painting from " .. pool .. with, Preview = cur_thumb,
         Actions = { activate = "systemctl --user start --no-block wallpaper-cycle.service" } })
   add({ Text = cycling and "󰑖  Auto-cycle: on" or "󰑖  Auto-cycle: off",
-        Subtext = (cycling and "every 5 min through your favourites  ·  Enter turns it off"
-                   or "Enter: change wallpaper every 5 min through your favourites")
+        Subtext = (cycling and ("every 5 min through " .. pool .. "  ·  Enter turns it off")
+                   or ("Enter: change wallpaper every 5 min through " .. pool))
                   .. "  ·  desktop, lock & login stay in sync",
         Preview = cur_thumb,
         Actions = { activate = cycling and "systemctl --user disable --now wallpaper-cycle.timer"
                                        or "systemctl --user enable --now wallpaper-cycle.timer" } })
+  add({ Text = mode.pool == "all" and "󰉏  Cycle pool: whole library" or "  Cycle pool: favourites",
+        Subtext = "what Next and Auto-cycle pick from  ·  Enter switches to "
+                  .. (mode.pool == "all" and "favourites" or "the whole library"),
+        Preview = cur_thumb, Actions = { activate = "wallpaper-crop --cycle pool" } })
+  add({ Text = "󰥔  Time of day: " .. onoff(mode.time_of_day),
+        Subtext = "morning sunrise & daylight, evening sunsets, night moonlight & storms  ·  Enter toggles",
+        Preview = cur_thumb, Actions = { activate = "wallpaper-crop --cycle time-of-day" } })
+  add({ Text = "󰘖  Spread out: " .. onoff(mode.spread),
+        Subtext = "skip paintings too similar to the last 5 shown  ·  Enter toggles",
+        Preview = cur_thumb, Actions = { activate = "wallpaper-crop --cycle spread" } })
+  add({ Text = "󰏘  Theme accent: " .. onoff(mode.accent),
+        Subtext = (mode.accent and "window borders take a colour from the wallpaper  ·  Enter restores the theme's"
+                   or "Enter: window borders take a colour from each wallpaper (off restores the theme's)"),
+        Preview = cur_thumb, Actions = { activate = "wallpaper-crop --cycle accent" } })
   add({ Text = "󰒝  Surprise me", Subtext = "a random painting from the whole library", Preview = cur_thumb,
-        Actions = { activate = "wallpaper-crop --random" } })
+        Actions = { activate = "wallpaper-crop --random all" } })
   if #favs > 0 then
     add({ Text = "󰒝  Surprise me from favourites", Subtext = n(#favs, "favourite"),
           Preview = cur_thumb, Actions = { activate = "wallpaper-crop --random favorites" } })

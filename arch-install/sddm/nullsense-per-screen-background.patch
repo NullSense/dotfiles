@@ -1,0 +1,31 @@
+--- a/Main.qml
++++ b/Main.qml
+@@ -234,6 +234,19 @@
+             clip: true
+             mipmap: true
+ 
++            // nullsense: each screen shows a render at its own physical pixel size,
++            // Backgrounds/nullsense/<W>x<H>.jpg, kept by ~/.local/bin/wallpaper-sync
++            // (wallpaper-crop --sync-screens), so Qt never rescales it; the shared
++            // Background file when there is none for this size.
++            property string fallbackSource: config.background || config.Background
++            property string screenSource: "Backgrounds/nullsense/"
++                + Math.round(Screen.width * Screen.devicePixelRatio) + "x"
++                + Math.round(Screen.height * Screen.devicePixelRatio) + ".jpg"
++            onStatusChanged: {
++                if (status === AnimatedImage.Error && source != Qt.resolvedUrl(fallbackSource))
++                    source = fallbackSource
++            }
++
+             Component.onCompleted:{
+                 var fileType = config.Background.substring(config.Background.lastIndexOf(".") + 1)
+                 const videoFileTypes = ["avi", "mp4", "mov", "mkv", "m4v", "webm"];
+@@ -243,7 +256,7 @@
+                     player.play();
+                 }
+                 else{
+-                    backgroundImage.source = config.background || config.Background
++                    backgroundImage.source = backgroundImage.screenSource
+                 }
+             }
+         }

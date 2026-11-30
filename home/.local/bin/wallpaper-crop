@@ -23,19 +23,27 @@ center (largest window, centered), full (whole painting, letterboxed).
 
 Library (OUT defaults to ~/Pictures/wallpapers):
   OUT/originals/<Artist>/<Title (year)>.<ext> [+ .json]   the source of truth (harpe saves here)
-  OUT/crops/<Artist>/<Title (year)>.jpg   smart crop, fit to --size, never upscaled
+  OUT/crops/<Artist>/<Title (year)>.jpg   smart crop, fit to --size (3840x2160: lock screen,
+                                          SDDM and the primary monitor), never upscaled
   OUT/.variants/crops/…/<variant>.jpg     other variants, rendered on first --set
+  OUT/.screens/<W>x<H>/<same path>        the same wallpaper rendered for every other detected
+                                          monitor size (hyprctl monitors), from the source
   OUT/.thumbs/crops/…/<variant>.jpg       2560x1440 previews for the wallpaper picker
-  OUT/index.tsv                           metadata + crop boxes read by the picker
+  OUT/.thumbs/crops/…/card.jpg            gallery card: smart crop, 4 nearest paintings, caption
+  OUT/index.tsv                           metadata, crop boxes and the 12 most similar paintings
   OUT/embeddings.npz                      Clipstral image embedding per painting (see Embeddings)
+Every final image is one Lanczos step in linear light from the source window
+straight to its target size (see `render`); wallpapers are JPEG q97 4:4:4.
 A source is reprocessed only when its size/mtime changes. Directories starting
 with "_" or "." (e.g. harpe/_upscaled) are skipped.
 
   wallpaper-crop                          # update library from default sources
   wallpaper-crop --set VARIANT SOURCE     # render if needed and make it the wallpaper
-  wallpaper-crop --random [favorites]     # apply a random painting
+  wallpaper-crop --random [all|favorites] # apply the next painting (cycle modes, see Cycle)
+  wallpaper-crop --cycle KEY[=VALUE]      # pool=favorites|all, time-of-day|spread|accent=on|off
+  wallpaper-crop --restore                # re-apply the current wallpaper on every monitor
   wallpaper-crop --fav SOURCE             # toggle favorite
-Favorites and recently applied paintings live in ~/.local/state/wallpaper/.
+Favorites, recently applied paintings and cycle modes live in ~/.local/state/wallpaper/.
   wallpaper-crop --preview DIR SRC...     # debug overlays: heatmap + variant boxes
 
 The models run in the local model stack, not in this process: DeepGaze MSDB and
@@ -50,6 +58,7 @@ http://127.0.0.1:9292).
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import re
@@ -70,7 +79,7 @@ HOME = Path.home()
 # from it and can be rebuilt.
 DEFAULT_OUT = HOME / "Pictures/wallpapers"
 DEFAULT_SOURCES = [DEFAULT_OUT / "originals"]
-GENERATED = ("crops", ".thumbs", ".variants")
+GENERATED = ("crops", ".thumbs", ".variants", ".screens")
 # Upscaled/cleaned copies of an original (never replacing it): same relative
 # path and stem under originals/_enhanced/, as PNG, with a .png.json record of
 # the method. When present, crops and previews are built from it; the
@@ -98,9 +107,17 @@ CENTER_PULL = 0.01       # max score handicap for the most off-center position
 ZOOMS = {"smart": 1.0, "closer": 0.85, "closest": 0.70}
 VARIANTS = [*ZOOMS, "center", "full"]
 # Picker previews. The preview pane is 1280x720 pt = 2560x1440 px on the 2x 4K panel,
-# so previews are 1440p; the smart crop's preview is the wallpaper file itself.
+# so every preview (smart crop included) is its own 1440p render.
 THUMB = (2560, 1440)
 THUMB_QUALITY = 90
+# Gallery card (a painting's preview in painting lists): the smart crop at
+# CARD_MAIN top-left, the 4 nearest paintings as CARD_TILE tiles down the right,
+# a caption band below. Both parts are kept as files so a card can be re-composed
+# (neighbours changed) without decoding the source again.
+CARD_MAIN = (1920, 1080)
+CARD_TILE = (640, 360)
+CARD_VERSION = "card-1"
+NEIGHBOURS = 12
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
 
 Box = tuple[int, int, int, int]
@@ -122,6 +139,7 @@ class Entry:
     meta: str = ""       # JSON from the harpe sidecar: museum, styles, keywords, url
     genre: str = ""      # JSON list: subject-matter genres split out of the sidecar styles
     pixels: str = ""     # AI-enhanced copy used for the pixels (originals/_enhanced/…), "" = the original
+    similar: str = ""    # JSON list: sources of the NEIGHBOURS most similar paintings (embedding cosine)
 
     def boxes(self) -> dict:
         return json.loads(self.variants)
@@ -558,18 +576,97 @@ def plan_variants(src: Image.Image, sal: Saliency) -> tuple[dict, np.ndarray | N
     return out, p
 
 
-def render(src: Image.Image, variant: str, box: Box, size: tuple[int, int]) -> Image.Image:
+# ── rendering ─────────────────────────────────────────────────────────────────
+# Every final image (wallpapers, per-monitor screens, variants, previews, card
+# parts) comes from `render`: ONE Lanczos step from the window in the source
+# straight to the target size, in linear light (sRGB → linear float per channel,
+# Pillow mode "F" LANCZOS, back to sRGB). Measured 2026-11-30 against Lanczos in
+# sRGB, vips and ImageMagick EWA: the most detail without halos or the darkened
+# fine detail of gamma-space filtering. Never resize an already-resized image.
+RENDER_VERSION = "linear-lanczos-1"  # a change re-renders every generated image once
+WALL_QUALITY = 97                    # wallpapers: JPEG q97, 4:4:4
+PART_QUALITY = 95                    # card parts (composed again into cards)
+# Source pixels converted to float per strip (x3 channels x 4 bytes): bounds
+# memory on gigapixel scans; results are identical to one full-frame pass.
+STRIP_PIXELS = 48_000_000
+
+_S8 = np.arange(256, dtype=np.float64) / 255
+SRGB_TO_LINEAR = np.where(_S8 <= 0.04045, _S8 / 12.92, ((_S8 + 0.055) / 1.055) ** 2.4).astype(np.float32)
+
+
+def linear_to_srgb8(lin: np.ndarray) -> np.ndarray:
+    lin = np.clip(lin, 0.0, 1.0)  # Lanczos lobes overshoot
+    s = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(lin, 1 / 2.4) - 0.055)
+    return np.rint(s * 255).astype(np.uint8)
+
+
+def resample(src: Image.Image, box, size: tuple[int, int]) -> Image.Image:
+    """`box` (x0, y0, x1, y1; floats ok) of RGB `src` → `size`, Lanczos in linear
+    light, in one step. Processed in horizontal strips of output rows, each with
+    the source rows its filter taps reach, so the result equals a full-frame
+    resize (Pillow clamps taps only at real image edges)."""
+    x0, y0, x1, y1 = (float(v) for v in box)
+    tw, th = size
+    sx, sy = (x1 - x0) / tw, (y1 - y0) / th
+    mx, my = 3 * max(sx, 1) + 2, 3 * max(sy, 1) + 2  # Lanczos-3 support (+ rounding slack)
+    cx0, cx1 = max(0, int(x0 - mx)), min(src.width, int(np.ceil(x1 + mx)))
+    rows = max(8, int(STRIP_PIXELS / max(1, cx1 - cx0) / max(sy, 1)))
+    out = np.empty((th, tw, 3), np.uint8)
+    for r0 in range(0, th, rows):
+        r1 = min(th, r0 + rows)
+        by0, by1 = y0 + r0 * sy, y0 + r1 * sy
+        cy0, cy1 = max(0, int(by0 - my)), min(src.height, int(np.ceil(by1 + my)))
+        strip = np.asarray(src.crop((cx0, cy0, cx1, cy1)).convert("RGB"))
+        sub = (x0 - cx0, by0 - cy0, x1 - cx0, by1 - cy0)
+        for c in range(3):
+            lin = Image.fromarray(SRGB_TO_LINEAR[strip[..., c]], "F")
+            res = lin.resize((tw, r1 - r0), Image.Resampling.LANCZOS, box=sub)
+            out[r0:r1, :, c] = linear_to_srgb8(np.asarray(res))
+    return Image.fromarray(out, "RGB")
+
+
+def fill_box(box, aspect: float) -> tuple[float, float, float, float]:
+    """Largest centred sub-window of `box` with the target aspect (what a
+    fill-scaled display would show), so a portrait monitor gets a real render."""
+    x0, y0, x1, y1 = (float(v) for v in box)
+    w, h = x1 - x0, y1 - y0
+    if w / h > aspect:
+        nw = h * aspect
+        x0 += (w - nw) / 2
+        return (x0, y0, x0 + nw, y1)
+    nh = w / aspect
+    y0 += (h - nh) / 2
+    return (x0, y0, x1, y0 + nh)
+
+
+def render_plan(variant: str, box, src_size: tuple[int, int], size: tuple[int, int], upscale: bool = False) -> tuple:
+    """What `render` will do, as a comparable value: two targets with the same
+    plan produce the same image (so a monitor can share the base file).
+      ("crop", box)                   window at native resolution (never upscale)
+      ("resample", box, size)         one linear-light Lanczos step
+      ("full", image_size, canvas)    whole painting on a canvas of the target's aspect"""
     tw, th = size
     if variant != "full":
-        img = src.crop(tuple(box))
-        return img.resize((tw, th), Image.Resampling.LANCZOS) if img.width > tw else img
-    # Whole painting on a 16:9 canvas; bars take the painting's darkened edge colour.
-    cw, ch = (src.width, round(src.width / ASPECT)) if src.width / src.height > ASPECT \
-        else (round(src.height * ASPECT), src.height)
-    fit = min(1.0, tw / cw, th / ch)
-    img = src.resize((round(src.width * fit), round(src.height * fit)), Image.Resampling.LANCZOS) \
-        if fit < 1 else src
-    cw, ch = round(cw * fit), round(ch * fit)
+        b = fill_box(box, tw / th)
+        if b[2] - b[0] <= tw and not upscale:
+            return ("crop", tuple(round(v) for v in b))
+        return ("resample", tuple(round(v, 3) for v in b), (tw, th))
+    sw, sh = src_size
+    aspect = tw / th
+    cw, ch = (sw, sw / aspect) if sw / sh > aspect else (sh * aspect, sh)
+    fit = min(tw / cw, th / ch) if upscale else min(1.0, tw / cw, th / ch)
+    return ("full", (round(sw * fit), round(sh * fit)), (round(cw * fit), round(ch * fit)))
+
+
+def render(src: Image.Image, variant: str, box, size: tuple[int, int], upscale: bool = False) -> Image.Image:
+    plan = render_plan(variant, box, src.size, size, upscale)
+    if plan[0] == "crop":
+        return src.crop(plan[1])
+    if plan[0] == "resample":
+        return resample(src, plan[1], plan[2])
+    # Whole painting on a canvas; bars take the painting's darkened edge colour.
+    _, (iw, ih), (cw, ch) = plan
+    img = src if (iw, ih) == src.size else resample(src, (0, 0, *src.size), (iw, ih))
     a = np.asarray(img, dtype=np.float32)
     edge = np.concatenate([a[:8].reshape(-1, 3), a[-8:].reshape(-1, 3),
                            a[:, :8].reshape(-1, 3), a[:, -8:].reshape(-1, 3)])
@@ -577,6 +674,118 @@ def render(src: Image.Image, variant: str, box: Box, size: tuple[int, int]) -> I
     canvas = Image.new("RGB", (cw, ch), colour)
     canvas.paste(img, ((cw - img.width) // 2, (ch - img.height) // 2))
     return canvas
+
+
+def save_jpeg(img: Image.Image, path: Path, quality: int, subsampling: int = 0) -> None:
+    """Atomic (swaybg, hyprlock and walker may read it at any moment)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    img.save(tmp, "JPEG", quality=quality, subsampling=subsampling, optimize=True)
+    os.replace(tmp, path)
+
+
+@dataclass(frozen=True)
+class Output:
+    """One generated image of a painting: `variant` rendered at `size`."""
+    path: Path
+    variant: str
+    size: tuple[int, int]
+    quality: int = WALL_QUALITY
+    subsampling: int = 0      # 0 = 4:4:4, 2 = 4:2:0
+    upscale: bool = False     # only card parts, which have fixed tile sizes
+
+
+def load_source(e: "Entry") -> Image.Image:
+    """The painting's pixels as RGB, without extra full-size copies (gigapixel scans)."""
+    img = Image.open(e.image)
+    ImageOps.exif_transpose(img, in_place=True)
+    return img if img.mode == "RGB" else img.convert("RGB")
+
+
+def render_outputs(src: Image.Image, e: "Entry", outputs: list[Output]) -> None:
+    boxes = e.boxes()
+    for o in outputs:
+        save_jpeg(render(src, o.variant, boxes[o.variant]["box"], o.size, o.upscale), o.path, o.quality, o.subsampling)
+
+
+# ── monitors ──────────────────────────────────────────────────────────────────
+# Wallpapers are rendered for each monitor's physical pixel size. crops/ stays at
+# --size (3840x2160: lock screen, SDDM, the primary monitor); every other size
+# gets its own render under OUT/.screens/<W>x<H>/ with the same relative path.
+SCREENS = ".screens"
+MONITORS_CACHE = STATE / "monitors.json"
+
+
+def monitor_sizes(monitors: list[dict]) -> list[tuple[str, int, int]]:
+    """(name, width, height) in physical pixels from `hyprctl monitors -j`;
+    transforms 1/3/5/7 (90°/270°, flipped or not) swap width and height."""
+    out = []
+    for m in monitors:
+        if m.get("disabled"):
+            continue
+        w, h = int(m["width"]), int(m["height"])
+        if int(m.get("transform", 0)) % 2 == 1:
+            w, h = h, w
+        out.append((m["name"], w, h))
+    return out
+
+
+def detect_monitors() -> list[tuple[str, int, int]]:
+    """Live monitors; the last ones seen when Hyprland isn't reachable (builds from
+    a unit before login, wallpaper-sync at graphical-session-pre)."""
+    mons = []
+    try:
+        r = subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True, timeout=5)
+        mons = monitor_sizes(json.loads(r.stdout)) if r.returncode == 0 else []
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        mons = []
+    if mons:
+        text = json.dumps(mons) + "\n"
+        if not MONITORS_CACHE.exists() or MONITORS_CACHE.read_text() != text:
+            MONITORS_CACHE.parent.mkdir(parents=True, exist_ok=True)
+            MONITORS_CACHE.write_text(text)
+        return mons
+    try:
+        return [tuple(m) for m in json.loads(MONITORS_CACHE.read_text())]
+    except (OSError, ValueError):
+        return []
+
+
+def variant_rel(e: "Entry", variant: str) -> str:
+    """Wallpaper file of a variant at the base size, relative to OUT."""
+    if variant == "smart":
+        return e.path
+    return str(Path(".variants") / Path(e.path).with_suffix("") / f"{variant}.jpg")
+
+
+def screen_file(out: Path, e: "Entry", variant: str, base: tuple[int, int], size: tuple[int, int]) -> Path:
+    """The file a monitor of `size` shows: the base wallpaper when rendering for
+    that size would give the same image (small sources), else its own render."""
+    rel = variant_rel(e, variant)
+    box, src = e.boxes()[variant]["box"], (e.src_w, e.src_h)
+    if size == base or render_plan(variant, box, src, size) == render_plan(variant, box, src, base):
+        return out / rel
+    return out / SCREENS / f"{size[0]}x{size[1]}" / rel
+
+
+def wall_outputs(out: Path, e: "Entry", variant: str, base: tuple[int, int],
+                 sizes: list[tuple[int, int]]) -> list[Output]:
+    """The base wallpaper of `variant` plus one render per monitor size that needs its own."""
+    outs = [Output(out / variant_rel(e, variant), variant, base)]
+    for size in dict.fromkeys(sizes):
+        f = screen_file(out, e, variant, base, size)
+        if f != outs[0].path:
+            outs.append(Output(f, variant, size))
+    return outs
+
+
+def preview_outputs(out: Path, e: "Entry") -> list[Output]:
+    """Picker previews (every variant, smart included) and the gallery card's parts."""
+    tdir = stem_dir(out, ".thumbs", e.path)
+    outs = [Output(tdir / f"{v}.jpg", v, THUMB, THUMB_QUALITY, 2) for v in e.boxes()]
+    outs.append(Output(tdir / "main.jpg", "smart", CARD_MAIN, PART_QUALITY, 0, True))
+    outs.append(Output(tdir / "tile.jpg", "smart", CARD_TILE, PART_QUALITY, 0, True))
+    return outs
 
 
 def write_preview(src: Image.Image, plan: dict, p: np.ndarray | None, path: Path) -> None:
@@ -682,34 +891,254 @@ def stem_dir(out: Path, kind: str, rel: str) -> Path:
     return out / kind / Path(rel).with_suffix("")
 
 
-def write_thumbs(src: Image.Image, plan: dict, out: Path, rel: str, size: tuple[int, int]) -> None:
-    """Picker previews for every variant except smart (its preview is the wallpaper)."""
-    tdir = stem_dir(out, ".thumbs", rel)
-    tdir.mkdir(parents=True, exist_ok=True)
-    for name, v in plan.items():
-        if name == "smart":
-            continue
-        img = render(src, name, v["box"], size)
-        img.resize(THUMB, Image.Resampling.LANCZOS).save(tdir / f"{name}.jpg", quality=THUMB_QUALITY)
+def purge_outputs(out: Path, rel: str) -> None:
+    """Remove a painting's generated files except its base crop (previews,
+    variants, card parts and every per-monitor render)."""
+    for kind in (".thumbs", ".variants"):
+        shutil.rmtree(stem_dir(out, kind, rel), ignore_errors=True)
+    screens = out / SCREENS
+    if screens.is_dir():
+        for d in screens.iterdir():
+            (d / rel).unlink(missing_ok=True)
+            shutil.rmtree(stem_dir(d, ".variants", rel), ignore_errors=True)
 
 
-def refresh_thumbs(out: Path, index: dict[str, "Entry"], size: tuple[int, int]) -> int:
-    """Re-render all previews from the stored crop boxes when THUMB changes (no models)."""
-    marker = out / ".thumbs" / ".size"
-    want = f"{THUMB[0]}x{THUMB[1]}q{THUMB_QUALITY}"
-    if marker.exists() and marker.read_text().strip() == want:
-        return 0
-    for i, e in enumerate(index.values(), 1):
+def ensure_outputs(out: Path, index: dict[str, "Entry"], base: tuple[int, int],
+                   sizes: list[tuple[int, int]], fresh: set[str] = frozenset()) -> int:
+    """Render every painting's missing outputs (base crop, per-monitor screens,
+    previews, card parts) from its source, one decode per painting. When the
+    render recipe changes (RENDER_VERSION, preview size/quality) everything is
+    re-rendered once, existing variants included; progress survives an
+    interrupted build. `fresh` = sources just rendered by this build."""
+    marker, progress = out / ".thumbs" / ".size", out / ".thumbs" / ".rerender"
+    want = f"{THUMB[0]}x{THUMB[1]}q{THUMB_QUALITY} {RENDER_VERSION} wall-q{WALL_QUALITY}"
+    full = not (marker.exists() and marker.read_text().strip() == want)
+    done = set(fresh)
+    if full and progress.exists():
+        lines = progress.read_text().splitlines()
+        if lines and lines[0] == want:
+            done |= set(lines[1:])
+    jobs = []
+    for e in index.values():
+        outs = wall_outputs(out, e, "smart", base, sizes) + preview_outputs(out, e)
+        if full and e.source not in done:
+            for v in e.boxes():  # on-demand variants already rendered: refresh in place
+                if v != "smart" and (out / variant_rel(e, v)).exists():
+                    outs += wall_outputs(out, e, v, base, sizes)
+            todo = outs
+        else:
+            todo = [o for o in outs if not o.path.exists()]
+        if todo:
+            jobs.append((e, todo))
+    if full:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        progress.write_text("\n".join([want, *sorted(done)]) + "\n")
+
+    def work(job):
+        e, todo = job
         try:
-            src = ImageOps.exif_transpose(Image.open(e.image)).convert("RGB")
+            render_outputs(load_source(e), e, todo)
+            return None
         except OSError as exc:  # source vanished mid-build; the next build drops it
-            print(f"preview {i}/{len(index)}  skipped {e.title}: {exc}", flush=True)
+            return exc
+
+    for i, ((e, todo), err) in enumerate(zip(jobs, pmap(work, jobs)), 1):
+        print(f"render {i}/{len(jobs)}  {len(todo)} images  {e.title}" + (f"  skipped: {err}" if err else ""), flush=True)
+        if full and not err:
+            with progress.open("a") as fh:
+                fh.write(e.source + "\n")
+    if full:
+        marker.write_text(want + "\n")
+        progress.unlink(missing_ok=True)
+    return len(jobs)
+
+
+# ── neighbours ────────────────────────────────────────────────────────────────
+
+def neighbours(sources: list[str], vectors: np.ndarray, k: int = NEIGHBOURS) -> dict[str, list[str]]:
+    """The k most similar other paintings per painting, by cosine of the
+    Clipstral embeddings (most similar first; ties by source order)."""
+    if len(sources) < 2:
+        return {s: [] for s in sources}
+    v = vectors.astype(np.float32)
+    v /= np.linalg.norm(v, axis=1, keepdims=True) + 1e-12
+    sim = v @ v.T
+    np.fill_diagonal(sim, -np.inf)
+    order = np.argsort(-sim, axis=1, kind="stable")[:, : min(k, len(sources) - 1)]
+    return {s: [sources[j] for j in row] for s, row in zip(sources, order)}
+
+
+def update_neighbours(out: Path, index: dict[str, "Entry"]) -> int:
+    """Recompute every painting's `similar` list (cheap: N² dot products)."""
+    store = Embeddings(out / "embeddings.npz")
+    have = [e for e in index.values() if store.get(e.source, e.stamp) is not None]
+    near = neighbours([e.source for e in have], np.stack([store.get(e.source, e.stamp) for e in have])) if have else {}
+    n = 0
+    for e in index.values():
+        sim = json.dumps(near.get(e.source, []), ensure_ascii=False, separators=(",", ":"))
+        if e.similar != sim:
+            e.similar, n = sim, n + 1
+    return n
+
+
+# ── gallery cards ─────────────────────────────────────────────────────────────
+# A painting's preview in painting lists (2560x1440 = the picker's preview pane):
+#   ┌──────────────────────────────┬──────┐
+#   │ smart crop 1920x1080         │ near │ 4 nearest paintings, 640x360 each,
+#   │                              │ near │ tiny artist label
+#   │                              │ near │
+#   ├──────────────────────────────┤ near │
+#   │ title / artist · year · movement / tags      ■■■■■ palette │
+#   └──────────────────────────────┴──────┘
+# Composed from the main.jpg/tile.jpg parts, so new neighbours only re-compose.
+
+THEME_COLOURS = HOME / ".config/omarchy/current/theme/colors.toml"
+
+
+def theme_colours() -> dict[str, tuple[int, int, int]]:
+    """background/foreground/accent of the omarchy theme (gruvbox fallbacks)."""
+    cols = {"background": "#1d2021", "foreground": "#ebdbb2", "accent": "#fabd2f"}
+    try:
+        for k, v in re.findall(r'^\s*(background|foreground|accent)\s*=\s*"(#[0-9a-fA-F]{6})"', THEME_COLOURS.read_text(), re.M):
+            cols[k] = v
+    except OSError:
+        pass
+    return {k: tuple(int(v[i:i + 2], 16) for i in (1, 3, 5)) for k, v in cols.items()}
+
+
+@functools.lru_cache(maxsize=None)
+def font(pattern: str, size: int):
+    """A system font by fontconfig pattern (Pillow's default font if none)."""
+    from PIL import ImageFont
+    try:
+        r = subprocess.run(["fc-match", "-f", "%{file}\t%{index}", pattern], capture_output=True, text=True, timeout=5)
+        path, _, idx = r.stdout.partition("\t")
+        return ImageFont.truetype(path, size, index=int(idx or 0))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ImageFont.load_default(size)
+
+
+def dominant_colours(img: Image.Image, n: int = 5) -> list[tuple[tuple[int, int, int], float]]:
+    """Up to n distinct dominant colours with their share of the image, most common first."""
+    small = img.convert("RGB").resize((160, 90), Image.Resampling.BOX)  # analysis only
+    q = small.quantize(colors=max(8, 2 * n), method=Image.Quantize.MEDIANCUT)
+    pal = q.getpalette()
+    counts = sorted(q.getcolors(), reverse=True)
+    total = sum(c for c, _ in counts) or 1
+    out: list[tuple[tuple[int, int, int], float]] = []
+    for c, i in counts:
+        rgb = tuple(pal[3 * i: 3 * i + 3])
+        if all(sum((a - b) ** 2 for a, b in zip(rgb, o)) > 28 ** 2 for o, _ in out):
+            out.append((rgb, c / total))
+    return out[:n]
+
+
+def mix(a, b, t: float) -> tuple[int, int, int]:
+    return tuple(round(x * (1 - t) + y * t) for x, y in zip(a, b))
+
+
+def fit_text(draw, text: str, fnt, width: int) -> str:
+    if draw.textlength(text, font=fnt) <= width:
+        return text
+    while text and draw.textlength(text + "…", font=fnt) > width:
+        text = text[:-1]
+    return text.rstrip() + "…"
+
+
+def card_tags(e: "Entry") -> list[str]:
+    t = json.loads(e.tags) if e.tags else {}
+    return [*(t.get("subject") or [])[:2], *(t.get("mood") or [])[:2]]
+
+
+def compose_card(out: Path, e: "Entry", near: list["Entry"], colours: dict) -> Image.Image:
+    from PIL import ImageDraw
+    bg, fg, accent = colours["background"], colours["foreground"], colours["accent"]
+    W, H = THUMB
+    mw, mh = CARD_MAIN
+    tw, th = CARD_TILE
+    card = Image.new("RGB", (W, H), bg)
+    main = Image.open(stem_dir(out, ".thumbs", e.path) / "main.jpg").convert("RGB")
+    card.paste(main, (0, 0))
+    d = ImageDraw.Draw(card, "RGBA")
+    label = font("IBM Plex Sans:medium", 22)
+    for i in range(4):
+        x, y = mw, i * th
+        if i < len(near):
+            tile = stem_dir(out, ".thumbs", near[i].path) / "tile.jpg"
+            if tile.exists():
+                card.paste(Image.open(tile).convert("RGB"), (x, y))
+            # legibility: darken the tile's bottom edge behind the label
+            for k in range(64):
+                d.line([(x, y + th - 64 + k), (x + tw, y + th - 64 + k)], fill=(*bg, int(200 * k / 63)))
+            d.text((x + 20, y + th - 16), fit_text(d, near[i].artist or "My backgrounds", label, tw - 40),
+                   font=label, fill=fg, anchor="ls")
+    # gutters: column and between tiles
+    d.rectangle((mw, 0, mw + 3, H), fill=bg)
+    for i in range(1, 4):
+        d.rectangle((mw, i * th - 2, W, i * th + 1), fill=bg)
+
+    # caption band
+    y0, pad = mh, 56
+    swatch, gap = 84, 18
+    sw_x = mw - pad - 5 * swatch - 4 * gap
+    text_w = sw_x - pad - 48
+    title_font = next(f for f in (font("IBM Plex Sans:semibold", sz) for sz in (66, 58, 50))
+                      if d.textlength(e.title, font=f) <= text_w or f.size == 50)
+    d.text((pad, y0 + 112), fit_text(d, e.title, title_font, text_w), font=title_font, fill=fg, anchor="ls")
+    mv = json.loads(e.movement) if e.movement else []
+    meta = "  ·  ".join(x for x in (e.artist or "My backgrounds", e.year, *(mv[:1])) if x)
+    d.text((pad, y0 + 182), fit_text(d, meta, font("IBM Plex Sans", 34), text_w),
+           font=font("IBM Plex Sans", 34), fill=mix(fg, bg, 0.3), anchor="ls")
+    tags = "   ".join(t.upper() for t in card_tags(e))
+    mono = font("IBM Plex Mono:medium", 25)
+    d.text((pad, y0 + 250), fit_text(d, tags, mono, text_w), font=mono, fill=accent, anchor="ls")
+    hexes = font("IBM Plex Mono", 18)
+    sy = y0 + (H - mh - swatch) // 2 - 14
+    for i, (rgb, _) in enumerate(dominant_colours(main, 5)):
+        x = sw_x + i * (swatch + gap)
+        d.rectangle((x, sy, x + swatch - 1, sy + swatch - 1), fill=rgb, outline=mix(bg, fg, 0.18), width=2)
+        d.text((x + swatch // 2, sy + swatch + 30), "#%02x%02x%02x" % rgb, font=hexes,
+               fill=mix(fg, bg, 0.45), anchor="ms")
+    d.rectangle((0, mh, mw - 1, mh + 1), fill=mix(bg, fg, 0.12))
+    return card
+
+
+def ensure_cards(out: Path, index: dict[str, "Entry"]) -> int:
+    """(Re)compose cards whose painting, neighbours, parts or theme changed."""
+    import hashlib
+    sig_path = out / ".thumbs" / ".cards.json"
+    try:
+        sigs = json.loads(sig_path.read_text())
+    except (OSError, ValueError):
+        sigs = {}
+    colours = theme_colours()
+    mtime = lambda f: f.stat().st_mtime_ns if f.exists() else 0
+    jobs = []
+    for e in index.values():
+        tdir = stem_dir(out, ".thumbs", e.path)
+        if not (tdir / "main.jpg").exists():
             continue
-        write_thumbs(src, e.boxes(), out, e.path, size)
-        print(f"preview {i}/{len(index)}  {e.title}", flush=True)
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text(want + "\n")
-    return len(index)
+        near = [index[s] for s in json.loads(e.similar or "[]") if s in index][:4]
+        parts = [(str(stem_dir(out, ".thumbs", n.path) / "tile.jpg"), n.artist) for n in near]
+        sig = hashlib.sha1(json.dumps([
+            CARD_VERSION, e.title, e.artist, e.year, e.movement, card_tags(e), mtime(tdir / "main.jpg"),
+            [(f, a, mtime(Path(f))) for f, a in parts], colours]).encode()).hexdigest()
+        if sigs.get(e.source) != sig or not (tdir / "card.jpg").exists():
+            jobs.append((e, near, sig))
+
+    def work(job):
+        e, near, _ = job
+        save_jpeg(compose_card(out, e, near, colours), stem_dir(out, ".thumbs", e.path) / "card.jpg", THUMB_QUALITY, 0)
+
+    for (e, _, sig), _ in zip(jobs, pmap(work, jobs)):
+        sigs[e.source] = sig
+    sigs = {k: v for k, v in sigs.items() if k in index}
+    tmp = sig_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(sigs, ensure_ascii=False, indent=0) + "\n")
+    os.replace(tmp, sig_path)
+    if jobs:
+        print(f"{len(jobs)} gallery cards composed", flush=True)
+    return len(jobs)
 
 
 # Paintings processed concurrently. The GPU work is serialised in the model server;
@@ -730,8 +1159,14 @@ def pmap(fn, items):
         pool.shutdown(cancel_futures=True)
 
 
+def parse_size(text: str) -> tuple[int, int]:
+    w, h = (int(v) for v in text.lower().split("x"))
+    return w, h
+
+
 def build(args) -> int:
-    size = tuple(int(v) for v in args.size.lower().split("x"))
+    size = parse_size(args.size)
+    sizes = [(w, h) for _, w, h in detect_monitors()]
     roots = [p.expanduser().resolve() for p in (args.sources or DEFAULT_SOURCES) if p.exists()]
     index_path = args.out / "index.tsv"
     index = {} if args.preview else load_index(index_path)
@@ -771,23 +1206,20 @@ def build(args) -> int:
             write_preview(src, plan, p, args.preview / rel)
             return None
 
-        for kind in (".thumbs", ".variants"):
-            shutil.rmtree(stem_dir(args.out, kind, rel), ignore_errors=True)
-        smart = render(src, "smart", plan["smart"]["box"], size)
-        out = args.out / rel
-        out.parent.mkdir(parents=True, exist_ok=True)
-        smart.save(out, quality=95, subsampling=0)
-        write_thumbs(src, plan, args.out, rel, size)
-
+        purge_outputs(args.out, rel)
         artist, title, year, meta = describe(root, f)
-        return Entry(rel, artist, title, year, src.width, src.height,
-                     json.dumps(plan, separators=(",", ":")), key, stamp, meta=meta,
-                     pixels=str(enhanced) if enhanced else "")
+        e = Entry(rel, artist, title, year, src.width, src.height,
+                  json.dumps(plan, separators=(",", ":")), key, stamp, meta=meta,
+                  pixels=str(enhanced) if enhanced else "")
+        render_outputs(src, e, wall_outputs(args.out, e, "smart", size, sizes) + preview_outputs(args.out, e))
+        return e
 
     sal = Saliency(Vision()) if todo else None
+    fresh = set()
     for entry in pmap(process, todo):
         if entry is not None:
             index[entry.source] = entry
+            fresh.add(entry.source)
             changed += 1
             if changed % 10 == 0:  # an interrupted build keeps its progress
                 save_index(index_path, index)
@@ -796,10 +1228,12 @@ def build(args) -> int:
         return 0
     changed += drop_departed(args.out, index, seen, roots)
     changed += enrich(args.out, index)  # after the drop: tag z-scores are library-relative
-    if changed or not index_path.exists():
+    regrouped = update_neighbours(args.out, index)  # not "changed": a new painting moves many lists
+    if changed or regrouped or not index_path.exists():
         args.out.mkdir(parents=True, exist_ok=True)
         save_index(index_path, index)
-    refresh_thumbs(args.out, index, size)  # after dropping entries whose source is gone
+    ensure_outputs(args.out, index, size, sizes, fresh)  # after dropping entries whose source is gone
+    ensure_cards(args.out, index)
     pruned = prune(args.out, index)
     print(f"{changed} changed, {pruned} stale files pruned, {len(index)} wallpapers in {args.out}")
     return 0
@@ -815,8 +1249,7 @@ def drop_departed(out: Path, index: dict[str, Entry], seen: set[str], roots: lis
         if any(o.path == e.path for o in index.values()):
             continue
         (out / e.path).unlink(missing_ok=True)
-        for kind in (".thumbs", ".variants"):
-            shutil.rmtree(stem_dir(out, kind, e.path), ignore_errors=True)
+        purge_outputs(out, e.path)
     return len(gone)
 
 
@@ -870,7 +1303,7 @@ def prune(out: Path, index: dict[str, Entry]) -> int:
     keep = set()
     for e in index.values():
         keep.add(out / e.path)
-        keep.update(stem_dir(out, ".thumbs", e.path) / f"{v}.jpg" for v in VARIANTS if v != "smart")
+        keep.update(stem_dir(out, ".thumbs", e.path) / f"{v}.jpg" for v in [*VARIANTS, "main", "tile", "card"])
         keep.update(stem_dir(out, ".variants", e.path) / f"{v}.jpg" for v in VARIANTS)
     n = 0
     # Only generated trees: originals/ (and anything else under OUT) is never touched.
@@ -878,13 +1311,55 @@ def prune(out: Path, index: dict[str, Entry]) -> int:
         if not top.is_dir():
             continue
         for f in top.rglob("*.jpg"):
-            if f not in keep:
+            # .screens/<W>x<H>/<rel> lives as long as the wallpaper at <rel> does
+            mirror = out / Path(*f.relative_to(top).parts[1:]) if top.name == SCREENS else f
+            if mirror not in keep:
                 f.unlink()
                 n += 1
         for d in sorted((d for d in top.rglob("*") if d.is_dir()), key=lambda d: -len(d.parts)):
             if not any(d.iterdir()):
                 d.rmdir()
     return n
+
+
+# ── applying ──────────────────────────────────────────────────────────────────
+# Desktop, lock screen and login show the same painting on every monitor, each
+# at the monitor's own pixel size from the same renders:
+#   desktop  swaybg, one image per output (apply_background)
+#   lock     hyprlock: STATE_COPIES/current@<output>.jpg + generated HYPRLOCK_GEN
+#   login    SDDM: SDDM_SCREENS/<W>x<H>.jpg, picked per screen by the theme's Main.qml
+# The link LINK (omarchy's current background, 3840x2160) stays the single source
+# of "what is the wallpaper"; sddm-background-sync.path runs wallpaper-sync on
+# every change, which heals a dangling link and then runs `--sync-screens`.
+LINK = HOME / ".config/omarchy/current/background"
+STATE_COPIES = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "omarchy/wallpaper"
+HYPRLOCK_CONF = HOME / ".config/hypr/hyprlock.conf"
+HYPRLOCK_GEN = HOME / ".config/hypr/hyprlock-backgrounds.conf"
+SDDM_SCREENS = Path("/usr/local/share/sddm/themes/nullsense-gruvbox/Backgrounds/nullsense")
+
+
+def entry_for_file(out: Path, index: dict[str, Entry], path: Path) -> tuple[Entry, str] | None:
+    """(entry, variant) whose base wallpaper file is `path`."""
+    try:
+        rel = Path(os.path.realpath(path)).relative_to(out.resolve())
+    except ValueError:
+        return None
+    for e in index.values():
+        if rel == Path(e.path):
+            return e, "smart"
+        if rel.parent == Path(".variants") / Path(e.path).with_suffix("") and rel.stem in e.boxes():
+            return e, rel.stem
+    return None
+
+
+def monitor_files(out: Path, e: Entry, variant: str, base: tuple[int, int],
+                  mons: list[tuple[str, int, int]]) -> list[tuple[str, tuple[int, int], Path]]:
+    """(output, size, file) per monitor, rendering any that are missing (one decode)."""
+    outs = wall_outputs(out, e, variant, base, [(w, h) for _, w, h in mons])
+    missing = [o for o in outs if not o.path.exists()]
+    if missing:
+        render_outputs(load_source(e), e, missing)
+    return [(name, (w, h), screen_file(out, e, variant, base, (w, h))) for name, w, h in mons]
 
 
 def set_wallpaper(args) -> int:
@@ -894,46 +1369,334 @@ def set_wallpaper(args) -> int:
     e = load_index(args.out / "index.tsv").get(str(Path(source).expanduser().resolve()))
     if e is None:
         sys.exit(f"not in the library: {source} (run wallpaper-crop first)")
-    plan = e.boxes()
-    variant = variant if variant in plan else "smart"  # 16:9 sources only have smart
-    if variant == "smart":
-        target = args.out / e.path
-    else:
-        target = stem_dir(args.out, ".variants", e.path) / f"{variant}.jpg"
-        if not target.exists():
-            size = tuple(int(v) for v in args.size.lower().split("x"))
-            src = ImageOps.exif_transpose(Image.open(e.image)).convert("RGB")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            render(src, variant, plan[variant]["box"], size).save(target, quality=95, subsampling=0)
-    rc = apply_background(target)
+    variant = variant if variant in e.boxes() else "smart"  # 16:9 sources only have smart
+    files = monitor_files(args.out, e, variant, parse_size(args.size), detect_monitors())
+    target = args.out / variant_rel(e, variant)
+    if not target.exists():  # no monitors known: still render the base
+        render_outputs(load_source(e), e, [Output(target, variant, parse_size(args.size))])
+    rc = apply_background(target, files)
     if rc == 0:
         remember("recent", e.source, limit=40)
     return rc
 
 
-def apply_background(target: Path) -> int:
+def apply_background(target: Path, outputs: list[tuple[str, tuple[int, int], Path]] = ()) -> int:
     """Make `target` the wallpaper: re-point omarchy's current/background link
-    (atomically) and restart swaybg in its own transient unit. omarchy-theme-bg-set
-    backgrounds swaybg with setsid, which dies with the caller's cgroup when the
-    caller is a short-lived unit (the cycle timer) — a black desktop. The lock
-    and login copies follow the link via sddm-background-sync.path."""
-    link = HOME / ".config/omarchy/current/background"
-    tmp = link.with_name(".background.new")
+    (atomically) and restart swaybg in its own transient unit, with each output's
+    own render (`-o '*'` first: a monitor plugged in later gets the base file).
+    omarchy-theme-bg-set backgrounds swaybg with setsid, which dies with the
+    caller's cgroup when the caller is a short-lived unit (the cycle timer) — a
+    black desktop. The lock and login copies follow the link via
+    sddm-background-sync.path."""
+    tmp = LINK.with_name(".background.new")
     tmp.unlink(missing_ok=True)
     os.symlink(target, tmp)
-    os.replace(tmp, link)
+    os.replace(tmp, LINK)
+    cmd = ["swaybg", "-o", "*", "-i", str(LINK), "-m", "fill"]
+    for name, _, f in outputs:
+        cmd += ["-o", name, "-i", str(f), "-m", "fill"]
     # Start the new swaybg before stopping the old one: both draw on the
     # background layer, so the swap has no black frame (it runs every few min).
     old = subprocess.run(["pgrep", "-x", "swaybg"], capture_output=True, text=True).stdout.split()
-    rc = subprocess.call(["uwsm-app", "-t", "service", "-s", "b", "--",
-                          "swaybg", "-i", str(link), "-m", "fill"])
+    rc = subprocess.call(["uwsm-app", "-t", "service", "-s", "b", "--", *cmd])
     if rc == 0 and old:
         import time
         time.sleep(0.6)  # let the new surface map before the old one goes
         subprocess.call(["kill", *old])
     elif rc != 0:
         print("could not start swaybg; keeping the previous one", file=sys.stderr)
+    if read_cycle()["accent"]:
+        apply_accent(target)
     return rc
+
+
+def restore(args) -> int:
+    """Re-apply the current wallpaper with per-monitor images (login, new monitor)."""
+    target = Path(os.path.realpath(LINK))
+    found = entry_for_file(args.out, load_index(args.out / "index.tsv"), target) if target.exists() else None
+    if not found:  # a theme background or a healed copy: one image for all outputs
+        return apply_background(target) if target.exists() else 1
+    e, variant = found
+    return apply_background(target, monitor_files(args.out, e, variant, parse_size(args.size), detect_monitors()))
+
+
+def copy_if_changed(src: Path, dst: Path) -> bool:
+    import filecmp
+    if dst.exists() and filecmp.cmp(src, dst, shallow=False):
+        return False
+    tmp = dst.with_name(f".{dst.name}.tmp")
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
+    return True
+
+
+def hyprlock_backgrounds(mons: list[tuple[str, int, int]], conf_text: str) -> str:
+    """Per-output background blocks for hyprlock, with the look (blur, brightness,
+    colour fallback…) of the catch-all `background` block in hyprlock.conf."""
+    m = re.search(r"^background\s*\{(.*?)^\}", conf_text, re.M | re.S)
+    look = [l.strip() for l in (m.group(1).splitlines() if m else [])
+            if l.strip() and not l.strip().startswith("#") and not re.match(r"(monitor|path)\s*=", l.strip())]
+    blocks = ["# Generated by wallpaper-crop --sync-screens: one lock background per monitor,",
+              "# at its own resolution. Do not edit; the look comes from hyprlock.conf."]
+    for name, _, _ in mons:
+        blocks += ["", "background {", f"    monitor = {name}",
+                   f"    path = {STATE_COPIES / f'current@{name}.jpg'}", *(f"    {l}" for l in look), "}"]
+    return "\n".join(blocks) + "\n"
+
+
+def sync_screens(args) -> int:
+    """Lock-screen and login copies of the current wallpaper, one per monitor size
+    (called by wallpaper-sync after every change of LINK)."""
+    target = Path(os.path.realpath(LINK))
+    if not target.exists():
+        return 0  # wallpaper-sync heals a dangling link first
+    mons = detect_monitors()
+    base = parse_size(args.size)
+    STATE_COPIES.mkdir(parents=True, exist_ok=True)
+    files: dict[str, tuple[tuple[int, int], Path]] = {}
+    found = entry_for_file(args.out, load_index(args.out / "index.tsv"), target)
+    if found:
+        files = {n: (size, f) for n, size, f in monitor_files(args.out, found[0], found[1], base, mons)}
+    elif target != (STATE_COPIES / "current").resolve():
+        # A theme background (omarchy-theme-bg-set): fill-crop it per monitor.
+        src = ImageOps.exif_transpose(Image.open(target)).convert("RGB")
+        for name, w, h in mons:
+            f = STATE_COPIES / f".render@{name}.jpg"
+            save_jpeg(render(src, "smart", (0, 0, *src.size), (w, h)), f, WALL_QUALITY)
+            files[name] = ((w, h), f)
+    # else: the link was healed to the last-good copy; the per-monitor copies are last-good too
+    for name, (size, f) in files.items():
+        copy_if_changed(f, STATE_COPIES / f"current@{name}.jpg")
+        if SDDM_SCREENS.is_dir() and os.access(SDDM_SCREENS, os.W_OK):
+            copy_if_changed(f, SDDM_SCREENS / f"{size[0]}x{size[1]}.jpg")
+        if f.name.startswith(".render@"):
+            f.unlink(missing_ok=True)
+    if mons:
+        try:
+            text = hyprlock_backgrounds(mons, HYPRLOCK_CONF.read_text())
+        except OSError:
+            text = hyprlock_backgrounds(mons, "")
+        if not HYPRLOCK_GEN.exists() or HYPRLOCK_GEN.read_text() != text:
+            HYPRLOCK_GEN.write_text(text)
+    return 0
+
+
+# ── cycle modes ───────────────────────────────────────────────────────────────
+# STATE/cycle.json, toggled from the picker home (`--cycle`), read by --random:
+#   pool         "favorites" (default) or "all"
+#   time_of_day  pick paintings whose mood fits the hour (TIME_MOODS)
+#   spread       skip paintings too similar to the last few shown
+#   accent       window borders take a colour from the wallpaper (off restores)
+CYCLE = STATE / "cycle.json"
+CYCLE_DEFAULTS = {"pool": "favorites", "time_of_day": False, "spread": False, "accent": False}
+TIME_MOODS = [  # (from hour, to hour, moods that fit)
+    (5, 11, {"Sunrise", "Golden light", "Daylight", "Mist"}),
+    (11, 17, {"Daylight", "Serene", "Golden light"}),
+    (17, 21, {"Sunset", "Golden light"}),
+    (21, 5, {"Night", "Moonlight", "Brooding", "Storm", "Apocalyptic"}),
+]
+TIME_MIN = 6        # fewer fitting paintings in the pool: use the whole pool
+SPREAD_RECENT = 5   # compared against the last N shown
+# Cosine above which two paintings count as "the same kind of picture". Clipstral
+# over the library (2026-11-30, 255 paintings): pairs median 0.57, P95 0.74, P99
+# 0.81; a painting's nearest neighbour median 0.83, its 12th 0.72. 0.75 ≈ P96:
+# only close relatives (same series, same view, same motif) are held back.
+SPREAD_COS = 0.75
+
+
+def read_cycle() -> dict:
+    try:
+        d = json.loads(CYCLE.read_text())
+    except (OSError, ValueError):
+        d = {}
+    return {**CYCLE_DEFAULTS, **{k: v for k, v in d.items() if k in CYCLE_DEFAULTS or k == "accent_restore"}}
+
+
+def write_cycle(d: dict) -> None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = CYCLE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d, indent=1) + "\n")
+    os.replace(tmp, CYCLE)
+
+
+def time_pool(pool: list[str], moods: dict[str, list[str]], hour: int) -> set[str] | None:
+    """Paintings in `pool` whose mood fits the hour; None (= no filter) if too few."""
+    want = next(m for a, b, m in TIME_MOODS if (a <= hour < b if a < b else (hour >= a or hour < b)))
+    fit = {s for s in pool if want & set(moods.get(s, []))}
+    return fit if len(fit) >= TIME_MIN else None
+
+
+def spread_filter(vectors: dict[str, np.ndarray], recent: list[str], threshold: float = SPREAD_COS):
+    """Predicate: is a painting too similar to one of the last shown?"""
+    shown = [vectors[s].astype(np.float32) for s in recent[:SPREAD_RECENT] if s in vectors]
+    if not shown:
+        return None
+    m = np.stack(shown)
+    m /= np.linalg.norm(m, axis=1, keepdims=True) + 1e-12
+
+    def too_close(s: str) -> bool:
+        v = vectors.get(s)
+        if v is None:
+            return False
+        v = v.astype(np.float32) / (np.linalg.norm(v) + 1e-12)
+        return bool((m @ v).max() > threshold)
+    return too_close
+
+
+def pick_next(bag: list[str], pool: list[str], rng, current: str | None = None,
+              allowed: set[str] | None = None, too_close=None) -> tuple[str, list[str]]:
+    """Next painting from a shuffle bag over `pool` (each painting once before
+    repeats; refilled when empty). With filters, the first bag item that passes
+    all of them wins; if none does, a painting from the whole pool that passes
+    (a repeat beats a mismatch); then the filters relax: spread first, then time
+    of day. Never the current wallpaper unless it is all there is."""
+    members = set(pool)
+    bag = [s for s in bag if s in members]
+    if not bag:
+        bag = pool[:]
+        rng.shuffle(bag)
+    fits_time = (lambda s: s in allowed) if allowed is not None else (lambda s: True)
+    spread_ok = (lambda s: not too_close(s)) if too_close else (lambda s: True)
+    for accept in (lambda s: fits_time(s) and spread_ok(s), fits_time, lambda s: True):
+        for s in bag:
+            if s != current and accept(s):
+                bag.remove(s)
+                return s, bag
+        others = [s for s in pool if s != current and accept(s)]
+        if others:
+            return rng.choice(others), bag
+    return bag.pop(0), bag
+
+
+# ── theme accent ──────────────────────────────────────────────────────────────
+# Hyprland's window borders (general:col.active_border, group:col.border_active:
+# the colours omarchy themes set to their accent; here lua/looknfeel.lua's) are
+# set at runtime through `hyprctl eval` — no config file is written. The values
+# in force before the first change are kept in cycle.json `accent_restore` and
+# put back when the mode is turned off. A config reload also restores them,
+# until the next wallpaper.
+ACCENT_OPTIONS = {"general:col.active_border": ("general", "active_border"),
+                  "group:col.border_active": ("group", "border_active")}
+
+
+def wcag_contrast(a, b) -> float:
+    def lum(c):
+        c = [v / 255 for v in c]
+        c = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in c]
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    la, lb = sorted((lum(a), lum(b)), reverse=True)
+    return (la + 0.05) / (lb + 0.05)
+
+
+def pick_accent(palette: list[tuple[tuple[int, int, int], float]], background=(29, 32, 33)) -> tuple[int, int, int]:
+    """A prominent, saturated colour of the palette, made vivid and light enough
+    to read as a border on the theme background (WCAG contrast ≥ 4.5)."""
+    import colorsys
+
+    def score(rgb, share):
+        mx, mn = max(rgb) / 255, min(rgb) / 255
+        sat = (mx - mn) / mx if mx else 0.0
+        return sat * share ** 0.5 * (0.3 + mx)
+    rgb = max(palette, key=lambda p: score(*p))[0] if palette else (250, 189, 47)
+    h, l, s = colorsys.rgb_to_hls(*(v / 255 for v in rgb))
+    s, l = max(s, 0.55), min(max(l, 0.5), 0.75)
+    to8 = lambda: tuple(round(v * 255) for v in colorsys.hls_to_rgb(h, l, s))
+    while wcag_contrast(to8(), background) < 4.5 and l < 0.92:
+        l += 0.02
+    return to8()
+
+
+def hypr_value(getoption: str) -> dict | None:
+    """`hyprctl getoption` gradient output → the gradient as hl.config takes it
+    (a table: Lua config values are not hyprlang strings):
+    'gradient data: ff83a598 0deg' → {"colors": ["rgba(83a598ff)"], "angle": 0}."""
+    m = re.search(r"gradient data:\s*(.*)", getoption)
+    if not m:
+        return None
+    parts = m.group(1).split()
+    cols = [f"rgba({p[2:]}{p[:2]})" for p in parts if re.fullmatch(r"[0-9a-fA-F]{8}", p)]
+    angle = next((float(p[:-3]) for p in parts if re.fullmatch(r"-?[0-9.]+deg", p)), 0.0)
+    return {"colors": cols, "angle": int(angle) if angle == int(angle) else angle} if cols else None
+
+
+def lua_value(v) -> str:
+    if isinstance(v, dict):
+        return "{colors={%s},angle=%s}" % (",".join(f'"{c}"' for c in v["colors"]), v["angle"])
+    return f'"{v}"'
+
+
+def hypr_set(values: dict) -> bool:
+    groups: dict[str, list[str]] = {}
+    for opt, val in values.items():
+        section, key = ACCENT_OPTIONS[opt]
+        groups.setdefault(section, []).append(f"{key}={lua_value(val)}")
+    lua = "hl.config({" + ",".join(f"{sec}={{col={{{','.join(kv)}}}}}" for sec, kv in groups.items()) + "})"
+    try:
+        r = subprocess.run(["hyprctl", "eval", lua], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if r.returncode != 0 or r.stdout.strip() != "ok":
+        print(f"hyprctl eval: {r.stdout.strip() or r.stderr.strip()}", file=sys.stderr)
+        return False
+    return True
+
+
+def apply_accent(target: Path) -> None:
+    try:
+        img = Image.open(target)
+        img.draft("RGB", (480, 270))  # analysis only
+        rgb = pick_accent(dominant_colours(img.convert("RGB"), 12), theme_colours()["background"])
+    except OSError as exc:
+        print(f"accent: {exc}", file=sys.stderr)
+        return
+    state = read_cycle()
+    if "accent_restore" not in state:  # remember the theme's own colours, once
+        saved = {}
+        for opt in ACCENT_OPTIONS:
+            r = subprocess.run(["hyprctl", "getoption", opt], capture_output=True, text=True)
+            if (v := hypr_value(r.stdout)) is None:
+                print("accent: Hyprland not reachable; left unchanged", file=sys.stderr)
+                return
+            saved[opt] = v
+        state["accent_restore"] = saved
+        write_cycle(state)
+    if hypr_set({opt: "rgb(%02x%02x%02x)" % rgb for opt in ACCENT_OPTIONS}):
+        print("accent #%02x%02x%02x" % rgb)
+
+
+def restore_accent() -> None:
+    state = read_cycle()
+    saved = state.pop("accent_restore", None)
+    if saved and not hypr_set(saved):
+        print("accent: could not restore the theme colours; kept them for the next try", file=sys.stderr)
+        return
+    write_cycle(state)
+
+
+def set_cycle(arg: str) -> int:
+    """KEY or KEY=VALUE; a bare KEY toggles it."""
+    key, _, value = arg.partition("=")
+    key = key.strip().replace("-", "_")
+    state = read_cycle()
+    if key == "pool":
+        value = value or ("all" if state["pool"] == "favorites" else "favorites")
+        if value not in ("favorites", "all"):
+            sys.exit("pool: favorites or all")
+        state["pool"] = value
+    elif key in ("time_of_day", "spread", "accent"):
+        if value and value not in ("on", "off", "true", "false", "1", "0"):
+            sys.exit(f"{key}: on or off")
+        state[key] = (value in ("on", "true", "1")) if value else not state[key]
+    else:
+        sys.exit("--cycle: pool[=favorites|all], time-of-day, spread or accent[=on|off]")
+    write_cycle(state)
+    if key == "accent":
+        if state["accent"]:
+            apply_accent(Path(os.path.realpath(LINK)))
+        else:
+            restore_accent()
+    print(json.dumps({k: v for k, v in read_cycle().items() if k in CYCLE_DEFAULTS}))
+    return 0
 
 
 def remember(name: str, source: str, limit: int | None = None, toggle: bool = False) -> bool:
@@ -960,31 +1723,36 @@ def gaming() -> bool:
 
 
 def surprise(args) -> int:
-    """Apply the next painting from a shuffle bag over the pool (favourites with
-    `--random favorites`, falling back to the whole library). Every painting is
-    shown once, in random order, before any repeats; the bag is refilled and
-    reshuffled when empty and drops paintings that left the pool. Square-ish
-    works get the uncropped "full" variant, which reads better than any crop."""
+    """Apply the next painting (see pick_next) from the cycle pool: favourites or
+    the whole library (cycle.json `pool`, or `--random all|favorites`), with the
+    time-of-day and spread-out modes when on. Square-ish works get the uncropped
+    "full" variant, which reads better than any crop."""
+    import datetime
     import random
     index = load_index(args.out / "index.tsv")
+    modes = read_cycle()
+    which = modes["pool"] if args.random == "cycle" else args.random
     pool = list(index)
-    if args.random == "favorites" and (STATE / "favorites").exists():
+    if which == "favorites" and (STATE / "favorites").exists():
         favs = [l for l in (STATE / "favorites").read_text().splitlines() if l in index]
         pool = favs or pool
     if not pool:
         sys.exit("wallpaper library is empty (run wallpaper-crop)")
-    current = os.path.realpath(HOME / ".config/omarchy/current/background")
+    found = entry_for_file(args.out, index, Path(os.path.realpath(LINK)))
+    current = found[0].source if found else None
+    recent = [l for l in (STATE / "recent").read_text().splitlines() if l] if (STATE / "recent").exists() else []
 
-    bag_path = STATE / f"cycle-bag-{args.random}"
-    allowed = set(pool)
-    bag = [l for l in bag_path.read_text().splitlines() if l in allowed] if bag_path.exists() else []
-    if not bag:
-        bag = pool[:]
-        random.shuffle(bag)
-    pick = bag.pop(0)
-    if str(args.out / index[pick].path) == current and bag:  # don't "change" to the same one
-        bag.append(pick)
-        pick = bag.pop(0)
+    allowed = too_close = None
+    if modes["time_of_day"]:
+        moods = {s: (json.loads(index[s].tags).get("mood") or []) if index[s].tags else [] for s in pool}
+        allowed = time_pool(pool, moods, datetime.datetime.now().hour)
+    if modes["spread"]:
+        store = Embeddings(args.out / "embeddings.npz")
+        too_close = spread_filter({s: v for s, (_, v) in store.rows.items()}, recent)
+
+    bag_path = STATE / f"cycle-bag-{which}"
+    bag = bag_path.read_text().splitlines() if bag_path.exists() else []
+    pick, bag = pick_next(bag, pool, random, current=current, allowed=allowed, too_close=too_close)
     STATE.mkdir(parents=True, exist_ok=True)
     bag_path.write_text("\n".join(bag) + ("\n" if bag else ""))
 
@@ -1003,10 +1771,15 @@ def main() -> int:
     ap.add_argument("--notify", action="store_true", help="with --fav: confirm with a desktop notification")
     ap.add_argument("--skip-while-gaming", action="store_true",
                     help="with --random: do nothing while a game (steam_app_*/gamescope) is open")
-    ap.add_argument("--random", nargs="?", const="all", choices=["all", "favorites"],
-                    help="apply a random painting (smart crop)")
+    ap.add_argument("--random", nargs="?", const="cycle", choices=["cycle", "all", "favorites"],
+                    help="apply the next painting; the pool defaults to the cycle mode's")
+    ap.add_argument("--cycle", metavar="KEY[=VALUE]",
+                    help="set a cycle mode: pool[=favorites|all], time-of-day, spread, accent[=on|off] (bare = toggle)")
+    ap.add_argument("--restore", action="store_true", help="re-apply the current wallpaper on every monitor")
+    ap.add_argument("--sync-screens", action="store_true",
+                    help="refresh the per-monitor lock/login copies of the current wallpaper (wallpaper-sync)")
     ap.add_argument("--preview", type=Path, help="only write debug overlays here; library untouched")
-    ap.add_argument("--size", default="3840x2160", help="downscale outputs to fit this (never upscales)")
+    ap.add_argument("--size", default="3840x2160", help="size of crops/ (lock screen, login); never upscales")
     ap.add_argument("--force", action="store_true", help="reprocess unchanged sources")
     args = ap.parse_args()
     if args.fav:
@@ -1019,6 +1792,12 @@ def main() -> int:
             subprocess.call(["notify-send", "-a", "Wallpapers", "-t", "1800", msg,
                              e.title if e else Path(source).stem])
         return 0
+    if args.cycle:
+        return set_cycle(args.cycle)
+    if args.restore:
+        return restore(args)
+    if args.sync_screens:
+        return sync_screens(args)
     if args.random:
         if args.skip_while_gaming and gaming():
             print("game running; wallpaper unchanged")

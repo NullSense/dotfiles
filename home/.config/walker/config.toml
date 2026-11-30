@@ -36,8 +36,14 @@ additional_theme_location  = "~/.local/share/omarchy/default/walker/themes/"
 "clipboard"          = { input = " Clipboard history…", list = "Empty" }
 "bookmarks"          = { input = " Bookmark…",          list = "" }
 "archlinuxpkgs"      = { input = " Arch package…",      list = "" }
-"menus:omarchyBackgroundSelector" = { input = " Search title, artist or year…  ·  Enter: fit options", list = "No matching wallpapers — run wallpaper-crop" }
-"menus:wallpaperVariants" = { input = " Fit to screen…  ·  Enter: apply  ·  Esc: back", list = "" }
+"menus:wallpaperHome" = { input = " Wallpapers  ·  Enter: open  ·  type to filter", list = "Run wallpaper-crop to build the library" }
+"menus:wallpaperFacet" = { input = " Browse…  ·  Enter: open  ·  Esc: back", list = "" }
+"menus:wallpaperWorks" = { input = " Search title, artist, subject, mood, year…  ·  Enter: fit options  ·  Ctrl+F: ★  ·  Esc: back", list = "No matching paintings" }
+"menus:wallpaperList" = { input = " Search title, artist, subject, mood, year…  ·  Enter: fit options  ·  Ctrl+F: ★  ·  Esc: back", list = "No matching paintings" }
+"menus:omarchyBackgroundSelector" = { input = " Search title, artist, subject, mood, year…  ·  Enter: fit options  ·  Ctrl+F: ★  ·  Esc: back", list = "No matching paintings" }
+"menus:wallpaperWorksFit" = { input = " Fit to screen  ·  Enter: apply  ·  Esc: back", list = "" }
+"menus:wallpaperListFit" = { input = " Fit to screen  ·  Enter: apply  ·  Esc: back", list = "" }
+"menus:wallpaperVariants" = { input = " Fit to screen  ·  Enter: apply  ·  Esc: back", list = "" }
 
 [keybinds]
 quick_activate = []
@@ -73,3 +79,20 @@ provider = "websearch"
 [[providers.prefixes]]
 prefix   = "$"
 provider = "clipboard"
+
+# Wallpaper picker (elephant menus wallpaper_*.lua): painting rows have two
+# actions, open the fit options and toggle favourite. Walker only auto-binds
+# Return for single-action items, so bind both explicitly.
+[providers.actions]
+"menus:wallpaperWorks" = [
+  { action = "menus:open", label = "fit options", default = true, bind = "Return", after = "Nothing" },
+  { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
+]
+"menus:wallpaperList" = [
+  { action = "menus:open", label = "fit options", default = true, bind = "Return", after = "Nothing" },
+  { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
+]
+"menus:omarchyBackgroundSelector" = [
+  { action = "menus:open", label = "fit options", default = true, bind = "Return", after = "Nothing" },
+  { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
+]

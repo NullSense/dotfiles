@@ -54,6 +54,10 @@ with "_" or "." (e.g. harpe/_upscaled) are skipped.
 
   wallpaper-crop                          # update library from default sources
   wallpaper-crop --set VARIANT SOURCE     # render if needed and make it the wallpaper
+  wallpaper-crop --random [favorites]     # apply a random painting
+  wallpaper-crop --fav SOURCE             # toggle favorite
+Favorites and recently applied paintings live in ~/.local/state/wallpaper/.
+WALLPAPER_CROP_DEVICE=cpu runs the models on the CPU (keeps the GPU free).
   wallpaper-crop --preview DIR SRC...     # debug overlays: heatmap + variant boxes
 """
 from __future__ import annotations
@@ -65,7 +69,7 @@ import re
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass, fields
+from dataclasses import MISSING, dataclass, fields
 from pathlib import Path
 
 import numpy as np
@@ -105,9 +109,179 @@ class Entry:
     variants: str        # JSON {variant: {"box": [x0,y0,x1,y1], "kept": float}}
     source: str          # absolute source path
     stamp: str           # "<size>:<mtime_ns>" of the source
+    movement: str = ""   # JSON list, from Wikidata P135 of the artist
+    tags: str = ""       # JSON {"subject": [...], "mood": [...], "palette": [...], "clip", "stats"}
+    meta: str = ""       # JSON from the harpe sidecar: museum, styles, keywords, url
 
     def boxes(self) -> dict:
         return json.loads(self.variants)
+
+
+# ── discovery metadata ────────────────────────────────────────────────────────
+# Facets the picker browses by. Subject and mood are CLIP zero-shot over a fixed
+# vocabulary (label → prompt noun phrase); palette is measured; movement comes
+# from Wikidata. All are computed once per painting and cached in index.tsv.
+
+SUBJECTS = {
+    "Mountains": "mountains", "Sea & coast": "the sea or a rocky coast",
+    "Lakes & rivers": "a lake or a river", "Waterfalls": "a waterfall",
+    "Forest": "a forest", "Valleys": "a wide valley landscape",
+    "Ruins": "ancient ruins", "Architecture": "temples, palaces or grand architecture",
+    "City": "a city", "Ships": "sailing ships or boats", "Battle": "a battle",
+    "Crowds": "a crowd of people", "Figures": "a few human figures",
+    "Animals": "animals", "Myth & angels": "angels, gods or mythological figures",
+    "Volcano": "an erupting volcano", "Snow & ice": "snow and ice",
+    "Interior": "an indoor scene", "Sculpture": "a marble statue",
+}
+MOODS = {
+    "Storm": "a violent storm", "Sunset": "a sunset", "Sunrise": "a sunrise",
+    "Night": "a night scene", "Moonlight": "moonlight", "Golden light": "warm golden light",
+    "Mist": "mist and fog", "Serene": "a calm, serene scene",
+    "Apocalyptic": "fire, destruction and catastrophe", "Brooding": "a dark, brooding scene",
+    "Daylight": "clear bright daylight",
+}
+STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "wallpaper"
+
+
+def device() -> str:
+    """WALLPAPER_CROP_DEVICE=cpu keeps the GPU free (e.g. while gaming)."""
+    import torch
+    want = os.environ.get("WALLPAPER_CROP_DEVICE", "")
+    return want or ("cuda" if torch.cuda.is_available() else "cpu")
+
+
+class Tagger:
+    """CLIP similarity of a painting to every subject/mood prompt. RN50x64 is
+    the CLIP model DeepGaze MSDB already downloads, so no extra weights.
+    Labels are assigned library-relative in `label_library`."""
+
+    def __init__(self) -> None:
+        import clip
+        import torch
+        self.torch = torch
+        self.device = device()
+        self.model, self.preprocess = clip.load("RN50x64", device=self.device)
+        vocab = {**SUBJECTS, **MOODS}
+        with torch.inference_mode():
+            tokens = clip.tokenize([f"a painting of {p}" for p in vocab.values()]).to(self.device)
+            t = self.model.encode_text(tokens).float()
+        self.labels = list(vocab)
+        self.text = t / t.norm(dim=-1, keepdim=True)
+
+    def similarities(self, img: Image.Image) -> dict[str, float]:
+        with self.torch.inference_mode():
+            f = self.model.encode_image(self.preprocess(img).unsqueeze(0).to(self.device)).float()
+            f = f / f.norm(dim=-1, keepdim=True)
+            sims = (f @ self.text.T)[0].cpu().numpy()
+        return {label: round(float(v), 4) for label, v in zip(self.labels, sims)}
+
+
+def colour_stats(img: Image.Image) -> dict[str, float]:
+    a = np.asarray(img.convert("RGB").resize((256, 256)), dtype=np.float32) / 255
+    return {
+        "lum": round(float((a @ np.array([0.2126, 0.7152, 0.0722])).mean()), 4),
+        "warm": round(float((a[..., 0] - a[..., 2]).mean()), 4),
+        "sat": round(float((a.max(-1) - a.min(-1)).mean()), 4),
+    }
+
+
+# Library-relative labelling. Old master paintings are all somewhat warm, dark
+# and muted, and CLIP has per-prompt biases ("apocalyptic" scores high on any
+# dramatic sky), so absolute thresholds put most paintings in the same bucket.
+# Instead each label goes to the paintings that stand out on it: z-score of the
+# CLIP similarity across the library, and percentiles for colour.
+LABEL_Z = 1.0
+GROUP_MAX = {"subject": 3, "mood": 2}
+PALETTE = {  # label: (stat, percentile, side)
+    "Dark": ("lum", 30, "low"), "Bright": ("lum", 80, "high"),
+    "Warm": ("warm", 75, "high"), "Cool": ("warm", 20, "low"),
+    "Vivid": ("sat", 80, "high"), "Muted": ("sat", 20, "low"),
+}
+
+
+def label_library(index: dict[str, "Entry"]) -> None:
+    rows = [(e, json.loads(e.tags)) for e in index.values() if e.tags]
+    if not rows:
+        return
+    labels = list(SUBJECTS) + list(MOODS)
+    sims = np.array([[t["clip"][l] for l in labels] for _, t in rows])
+    z = (sims - sims.mean(0)) / (sims.std(0) + 1e-6)
+    stats = {k: np.array([t["stats"][k] for _, t in rows]) for k in ("lum", "warm", "sat")}
+    cut = {name: np.percentile(stats[k], q) for name, (k, q, _) in PALETTE.items()}
+    for i, (e, t) in enumerate(rows):
+        for group, vocab in (("subject", SUBJECTS), ("mood", MOODS)):
+            idx = [labels.index(l) for l in vocab]
+            # Within the group, rank by how much this painting stands out; always keep the best.
+            ranked = sorted(idx, key=lambda j: -z[i, j])
+            # ...but only among the prompts CLIP rates highest for it in absolute terms,
+            # so a label that is merely less-unlikely-than-usual doesn't stick.
+            top_raw = set(sorted(idx, key=lambda j: -sims[i, j])[:4])
+            t[group] = [labels[j] for j in ranked if z[i, j] >= LABEL_Z and j in top_raw][: GROUP_MAX[group]] \
+                or [labels[next((j for j in ranked if j in top_raw), ranked[0])]]
+        t["palette"] = [name for name, (k, _, side) in PALETTE.items()
+                        if (t["stats"][k] <= cut[name] if side == "low" else t["stats"][k] >= cut[name])] \
+            or ["Balanced"]
+        e.tags = json.dumps(t, ensure_ascii=False, separators=(",", ":"))
+
+
+class Movements:
+    """Artist → art movements (Wikidata P135), cached in OUT/artists.json.
+    Lookups that fail on the network are retried next build; misses are cached."""
+    API = "https://www.wikidata.org/w/api.php"
+    UA = {"User-Agent": "wallpaper-crop/1.0 (personal wallpaper library)"}
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.cache = json.loads(path.read_text()) if path.exists() else {}
+        self.dirty = False
+        self.failed: set[str] = set()
+
+    def _get(self, **params) -> dict:
+        import time
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+        url = self.API + "?" + urllib.parse.urlencode({**params, "format": "json"})
+        for attempt in range(4):
+            time.sleep(0.5)  # stay well under Wikidata's anonymous rate limit
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=self.UA), timeout=15) as r:
+                    return json.load(r)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 429 or attempt == 3:
+                    raise
+                time.sleep(float(exc.headers.get("Retry-After") or 5 * (attempt + 1)))
+
+    def of(self, artist: str) -> list[str]:
+        if not artist or artist in self.failed:
+            return []
+        if artist not in self.cache:
+            try:
+                hits = self._get(action="wbsearchentities", search=artist, language="en",
+                                 type="item", limit=7)["search"]
+                qid = next((h["id"] for h in hits if re.search(
+                    r"painter|artist|sculptor|draughtsman", h.get("description", ""), re.I)), None)
+                movements = []
+                if qid:
+                    claims = self._get(action="wbgetclaims", entity=qid, property="P135")["claims"]
+                    ids = [c["mainsnak"]["datavalue"]["value"]["id"]
+                           for c in claims.get("P135", []) if "datavalue" in c["mainsnak"]]
+                    if ids:
+                        ents = self._get(action="wbgetentities", ids="|".join(ids),
+                                         props="labels", languages="en")["entities"]
+                        movements = [ents[i]["labels"]["en"]["value"] for i in ids
+                                     if "en" in ents[i].get("labels", {})]
+                self.cache[artist] = {"qid": qid, "movements": [m[:1].upper() + m[1:] for m in movements]}
+                self.dirty = True
+            except OSError as exc:
+                print(f"wikidata lookup failed for {artist}: {exc}", file=sys.stderr)
+                self.failed.add(artist)
+                return []
+        return self.cache[artist]["movements"]
+
+    def save(self) -> None:
+        if self.dirty:
+            self.path.write_text(json.dumps(self.cache, indent=1, ensure_ascii=False) + "\n")
 
 
 # ── saliency ──────────────────────────────────────────────────────────────────
@@ -118,7 +292,7 @@ class Saliency:
         import deepgaze_pytorch
 
         self.torch = torch
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = device()
         self.model = deepgaze_pytorch.DeepGazeMSDB(pretrained=True).to(self.device).eval()
 
     def density(self, img: Image.Image, window_width_px: float) -> np.ndarray:
@@ -303,10 +477,31 @@ def parse_name(stem: str) -> tuple[str, str]:
     return stem, ""
 
 
-def describe(root: Path, f: Path) -> tuple[str, str, str]:
-    """(artist, title, year) from the source path: harpe keeps <Artist>/<Title (year)>."""
+def describe(root: Path, f: Path) -> tuple[str, str, str, str]:
+    """(artist, title, year, meta JSON) for a source. harpe saves
+    <Artist>/<Title (year)>.<ext> plus <file>.json (schema harpe.artwork/1) with
+    the museum record; the sidecar wins where it has a value."""
     artist = "" if f.parent == root else f.parent.name.replace("_", " ")
-    return (artist, *parse_name(f.stem))
+    title, year = parse_name(f.stem)
+    meta = {}
+    sidecar = f.with_name(f.name + ".json")
+    if sidecar.exists():
+        try:
+            d = json.loads(sidecar.read_text())
+        except ValueError:
+            d = {}
+        title = d.get("title") or title
+        year = str(d.get("year") or "") or year
+        meta = {
+            "museum": d.get("museum") or "",
+            "url": d.get("objectUrl") or "",
+            "styles": d.get("styles") or [],
+            "keywords": sorted({*(d.get("subjects") or []), *(d.get("tags") or [])})[:40],
+            "medium": d.get("medium") or "",
+            "date": d.get("date") or "",
+        }
+    clean = lambda v: re.sub(r"\s+", " ", str(v)).strip()
+    return artist, clean(title), clean(year), json.dumps(meta, ensure_ascii=False, separators=(",", ":")) if meta else ""
 
 
 def iter_sources(roots: list[Path]):
@@ -327,12 +522,14 @@ def load_index(path: Path) -> dict[str, Entry]:
     if not path.exists():
         return {}
     lines = path.read_text().splitlines()
-    names = [f.name for f in fields(Entry)]
-    if not lines or lines[0].split("\t") != names:
-        return {}  # older schema: rebuild
+    names = {f.name for f in fields(Entry)}
+    header = lines[0].split("\t") if lines else []
+    required = {f.name for f in fields(Entry) if f.default is MISSING}
+    if not required <= set(header):
+        return {}  # incompatible schema: rebuild
     out = {}
     for line in lines[1:]:
-        r = dict(zip(names, line.split("\t")))
+        r = {k: v for k, v in zip(header, line.split("\t")) if k in names}
         out[r["source"]] = Entry(**{**r, "src_w": int(r["src_w"]), "src_h": int(r["src_h"])})
     return out
 
@@ -370,8 +567,8 @@ def build(args) -> int:
         if not args.preview and not args.force and old and old.stamp == stamp \
                 and (args.out / old.path).exists():
             meta = describe(root, f)
-            if (old.artist, old.title, old.year) != meta:
-                old.artist, old.title, old.year = meta
+            if (old.artist, old.title, old.year, old.meta) != meta:
+                old.artist, old.title, old.year, old.meta = meta
                 changed += 1
             continue
 
@@ -397,13 +594,14 @@ def build(args) -> int:
             img = smart if name == "smart" else render(src, name, v["box"], size)
             img.resize(THUMB, Image.Resampling.LANCZOS).save(tdir / f"{name}.jpg", quality=85)
 
-        artist, title, year = describe(root, f)
+        artist, title, year, meta = describe(root, f)
         index[key] = Entry(rel, artist, title, year, src.width, src.height,
-                           json.dumps(plan, separators=(",", ":")), key, stamp)
+                           json.dumps(plan, separators=(",", ":")), key, stamp, meta=meta)
         changed += 1
 
     if args.preview:
         return 0
+    changed += enrich(args.out, index)
     # Drop entries (and their generated files) whose source left a scanned root.
     for key in [k for k in index if k not in seen and any(k.startswith(str(r) + "/") for r in roots)]:
         e = index.pop(key)
@@ -417,6 +615,34 @@ def build(args) -> int:
     pruned = prune(args.out, index)
     print(f"{changed} changed, {pruned} stale files pruned, {len(index)} wallpapers in {args.out}")
     return 0
+
+
+def enrich(out: Path, index: dict[str, Entry]) -> int:
+    """Fill discovery metadata (tags, palette, movement) where missing."""
+    movements = Movements(out / "artists.json")
+    tagger = None
+    n = 0
+    for e in index.values():
+        styles = json.loads(e.meta).get("styles", []) if e.meta else []
+        # Museum style terms when the sidecar has them, else the artist's
+        # primary Wikidata movement (later P135 values are often noise).
+        mv = json.dumps(styles[:2] or movements.of(e.artist)[:1], ensure_ascii=False)
+        if e.movement != mv:
+            e.movement = mv
+            n += 1
+        if e.tags and '"clip"' in e.tags:
+            continue
+        tagger = tagger or Tagger()
+        src = ImageOps.exif_transpose(Image.open(e.source)).convert("RGB")
+        src.thumbnail((1024, 1024))
+        e.tags = json.dumps({"clip": tagger.similarities(src), "stats": colour_stats(src)},
+                            separators=(",", ":"))
+        n += 1
+    before = {k: e.tags for k, e in index.items()}
+    label_library(index)
+    n += sum(before[k] != e.tags for k, e in index.items())
+    movements.save()
+    return n
 
 
 def prune(out: Path, index: dict[str, Entry]) -> int:
@@ -456,7 +682,39 @@ def set_wallpaper(args) -> int:
             src = ImageOps.exif_transpose(Image.open(e.source)).convert("RGB")
             target.parent.mkdir(parents=True, exist_ok=True)
             render(src, variant, plan[variant]["box"], size).save(target, quality=95, subsampling=0)
-    return subprocess.call(["omarchy-theme-bg-set", str(target)])
+    rc = subprocess.call(["omarchy-theme-bg-set", str(target)])
+    if rc == 0:
+        remember("recent", e.source, limit=40)
+    return rc
+
+
+def remember(name: str, source: str, limit: int | None = None, toggle: bool = False) -> bool:
+    """Move `source` to the top of STATE/<name> (one path per line). With
+    toggle, remove it instead when present. Returns whether it is now listed."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    path = STATE / name
+    items = [l for l in path.read_text().splitlines() if l] if path.exists() else []
+    present = source in items
+    items = [l for l in items if l != source]
+    listed = not (toggle and present)
+    if listed:
+        items.insert(0, source)
+    path.write_text("\n".join(items[:limit]) + ("\n" if items else ""))
+    return listed
+
+
+def surprise(args) -> int:
+    """Apply a random painting's smart crop (from favorites with --from favorites)."""
+    import random
+    index = load_index(args.out / "index.tsv")
+    pool = list(index)
+    if args.random == "favorites" and (STATE / "favorites").exists():
+        favs = [l for l in (STATE / "favorites").read_text().splitlines() if l in index]
+        pool = favs or pool
+    current = os.path.realpath(HOME / ".config/omarchy/current/background")
+    pool = [k for k in pool if str(args.out / index[k].path) != current] or pool
+    args.set = ["smart", random.choice(pool)]
+    return set_wallpaper(args)
 
 
 def main() -> int:
@@ -464,10 +722,19 @@ def main() -> int:
     ap.add_argument("sources", nargs="*", type=Path, help=f"default: {' '.join(map(str, DEFAULT_SOURCES))}")
     ap.add_argument("-o", "--out", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--set", nargs=2, metavar=("VARIANT", "SOURCE"), help="apply a variant as the wallpaper")
+    ap.add_argument("--fav", metavar="SOURCE", help="toggle a painting in the favorites list")
+    ap.add_argument("--random", nargs="?", const="all", choices=["all", "favorites"],
+                    help="apply a random painting (smart crop)")
     ap.add_argument("--preview", type=Path, help="only write debug overlays here; library untouched")
     ap.add_argument("--size", default="3840x2160", help="downscale outputs to fit this (never upscales)")
     ap.add_argument("--force", action="store_true", help="reprocess unchanged sources")
     args = ap.parse_args()
+    if args.fav:
+        on = remember("favorites", str(Path(args.fav).expanduser().resolve()), toggle=True)
+        print("★ added to favorites" if on else "removed from favorites")
+        return 0
+    if args.random:
+        return surprise(args)
     return set_wallpaper(args) if args.set else build(args)
 
 

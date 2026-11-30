@@ -1,8 +1,9 @@
 #!/bin/sh
-# Wallpaper picker: painting list with a large 16:9 preview → Enter → fit variants.
+# Wallpaper picker: home hub (surprise / favourites / recent / artists / movements /
+# subjects / mood / palette / era / all / semantic search) → paintings → fit variants.
 # Bound to SUPER+CTRL+SPACE (~/.config/hypr/bindings.conf). Data comes from the
 # library `wallpaper-crop` builds; menus in ~/.config/elephant/menus/
 # (omarchy_background_selector.lua, wallpaper_variants.lua); theme in
 # ~/.config/walker/themes/wallpaper/.
-exec omarchy-launch-walker -m menus:omarchyBackgroundSelector -t wallpaper \
+exec omarchy-launch-walker -m menus:wallpaperHome -t wallpaper \
   --width 1800 --minheight 720 --maxheight 720 "$@"

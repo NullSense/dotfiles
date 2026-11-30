@@ -209,6 +209,12 @@ function M.painting_entry(r, current, favs, fit_menu)
   if r.plan.smart and (r.plan.smart.box[3] - r.plan.smart.box[1]) < 2560 then
     table.insert(meta, "low-res")
   end
+  -- Square-ish works (Malevich, af Klint, Hammershøi interiors) lose too much to
+  -- any 16:9 crop; their composition reads best uncropped.
+  local w, h = tonumber(r.src_w), tonumber(r.src_h)
+  if w and h and h > 0 and w / h < 1.25 then
+    table.insert(meta, "square, try Full painting")
+  end
   return {
     Text = r.title,
     Subtext = table.concat(meta, "  ·  "),

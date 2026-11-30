@@ -26,21 +26,11 @@ game_pid() {
     jq -r '[.[] | select(.class | test("^(steam_app_|gamescope)"))][0].pid // empty'
 }
 
-# Ignore dot/underscore paths (hidden files, _upscaled) and in-flight downloads.
-exclude='/[._][^/]*$|/_[^/]*/|\.(part|tmp|crdownload|ytdl|aria2)$'
-
-inotifywait -m -r -q -e close_write,moved_to,moved_from,delete \
-  --exclude "$exclude" --format '%w%f' "${existing[@]}" |
-while IFS= read -r path; do
-  echo "change: $path"
-  # Debounce: keep draining events until the folder has been quiet for $QUIET s.
-  while IFS= read -r -t "$QUIET" more; do echo "change: $more"; done
-
+build() {
   while pid=$(game_pid) && [ -n "$pid" ]; do
     echo "game running (pid $pid); waiting for it to exit before building"
     tail --pid="$pid" -f /dev/null
   done
-
   echo "building library"
   if systemctl --user start wallpaper-crop.service; then
     summary=$(grep -E '^[0-9]+ changed' "$LOG" | tail -1)
@@ -53,4 +43,22 @@ while IFS= read -r path; do
   else
     notify-send -a Wallpapers -u critical "Wallpaper library build failed" "see $LOG"
   fi
+}
+
+# Ignore dot/underscore paths (hidden files, _upscaled) and in-flight downloads.
+exclude='/[._][^/]*$|/_[^/]*/|\.(part|tmp|crdownload|ytdl|aria2)$'
+
+# The leading "startup" line is a synthetic event: it makes the first round a
+# catch-up build for anything that arrived while the watcher wasn't running
+# (reboot, crash, maintenance). inotifywait is already watching by the time
+# that build runs, so nothing arriving meanwhile is lost. Builds are
+# incremental, so the catch-up is a quick no-op when nothing changed.
+{ echo "startup catch-up"; exec inotifywait -m -r -q -e close_write,moved_to,moved_from,delete \
+  --exclude "$exclude" --format '%w%f' "${existing[@]}"; } |
+while IFS= read -r path; do
+  echo "change: $path"
+  # Debounce: keep draining events until the folder has been quiet for $QUIET s.
+  while IFS= read -r -t "$QUIET" more; do echo "change: $more"; done
+
+  build
 done

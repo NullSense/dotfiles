@@ -36,16 +36,15 @@ additional_theme_location  = "~/.local/share/omarchy/default/walker/themes/"
 "clipboard"          = { input = " Clipboard history…", list = "Empty" }
 "bookmarks"          = { input = " Bookmark…",          list = "" }
 "archlinuxpkgs"      = { input = " Arch package…",      list = "" }
-# Wallpaper picker (elephant menus wallpaper_*.lua; layout and keys in
-# ~/.config/elephant/wallpaper/lib.lua). Key hints show in the bar below.
-"menus:wallpaperHome" = { input = " Search paintings, artists, moods… or describe a scene  ·  Enter: apply  ·  Tab: similar, fits, tags, colours", list = "Nothing matches" }
+# Wallpaper picker (elephant menus wallpaper_*.lua, ~/.config/elephant/wallpaper/lib.lua;
+# keys in [providers.actions] below). Key hints show in the bar below.
+"menus:wallpaperHome" = { input = " Search paintings, artists, moods… or describe a scene  ·  Enter: apply  ·  Ctrl+O: fits", list = "Nothing matches" }
 "menus:omarchyBackgroundSelector" = { input = " Search paintings, artists, moods… or describe a scene", list = "Nothing matches" }
 "menus:wallpaperCollection" = { input = " Search these paintings…", list = "No paintings here yet" }
 "menus:wallpaperBrowse" = { input = " Search movements, artists, subjects, moods…", list = "No matching collection" }
-"menus:wallpaperCard" = { input = " Painting  ·  Enter: open / apply  ·  Esc: back", list = "" }
-"menus:wallpaperColour" = { input = " Paintings sharing this colour…", list = "No painting shares this colour" }
-"menus:wallpaperSettings" = { input = " Wallpaper settings", list = "" }
 "menus:wallpaperFacet" = { input = " Search these collections…", list = "No matching collection" }
+"menus:wallpaperFits" = { input = " Fit to screen  ·  Enter: apply  ·  Esc: back", list = "" }
+"menus:wallpaperSettings" = { input = " Wallpaper settings", list = "" }
 "menus:wallpaperChoice" = { input = " Choose…", list = "" }
 
 [keybinds]
@@ -58,7 +57,7 @@ symbols = 1
 max_results = 256
 # Painting lists show the whole library (255 paintings on 2026-11-30, and the
 # watcher keeps adding), not the first 256.
-max_results_provider = { "menus:wallpaperHome" = 10000, "menus:wallpaperCollection" = 10000, "menus:wallpaperColour" = 10000, "menus:wallpaperBrowse" = 10000, "menus:wallpaperFacet" = 10000, "menus:omarchyBackgroundSelector" = 10000 }
+max_results_provider = { "menus:wallpaperHome" = 10000, "menus:wallpaperCollection" = 10000, "menus:wallpaperBrowse" = 10000, "menus:wallpaperFacet" = 10000, "menus:omarchyBackgroundSelector" = 10000 }
 default = ["desktopapplications", "websearch"]
 
 # Prefix routing — type these characters to switch provider mid-search:
@@ -86,55 +85,45 @@ provider = "websearch"
 prefix   = "$"
 provider = "clipboard"
 
-# Wallpaper picker: what every key does, and whether the picker stays open.
-# The list on the left never changes under you; the preview on the right is
-# real buttons (walker patch 0006) reached with Tab. Walker runs the FIRST
-# action listed for a key that the row has:
+# Wallpaper picker: what every key does, and whether the picker stays open. Walker
+# runs the FIRST action listed for a key that the row has. Painting rows have
+# `activate` and a submenu (wallpaperFits), so Return applies them; collection,
+# kind and shortcut rows have only the submenu, so Return opens it.
 #   painting row   Enter    apply it with its fit, close
 #                  Ctrl+F   favourite, stay, cursor stays (AsyncReload + walker patch 0001)
-#                  Tab      into the preview: arrows move between its buttons,
-#                           Enter on a recommendation shows its card there
-#                           (Ctrl+Enter applies it), on a collection chip / colour
-#                           opens that list, on a fit applies it, on the painting
-#                           applies it; Backspace steps back; Tab / Esc return here
+#                  Ctrl+O   its fits (wallpaperFits): Enter applies one and stays, ✓ moves
 #   shortcut / collection / kind row   Enter   open it
-#   setting        Enter   change it in place, stay, cursor stays; Change every / Cycle
-#                  from open their choices (Enter picks, stays, the tick moves)
-#   Esc            back along the path taken, onto the row left (walker patches 0003/0005)
+#   setting        Enter   change it in place, stay; Change every / Cycle from open
+#                  their choices (Enter picks, stays, the tick moves)
+#   Esc            back along the path taken, onto the row left (walker patches 0002/0003)
+# The painting-list key table is the same for the three painting lists.
 [providers.actions]
 "menus:wallpaperHome" = [
   { action = "activate", label = "apply", default = true, bind = "Return", after = "Close" },
   { action = "menus:open", label = "open", bind = "Return", after = "Nothing" },
   { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
+  { action = "menus:open", label = "fits", bind = "ctrl o", after = "Nothing" },
 ]
 "menus:wallpaperCollection" = [
   { action = "activate", label = "apply", default = true, bind = "Return", after = "Close" },
   { action = "menus:open", label = "open", bind = "Return", after = "Nothing" },
   { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
-]
-"menus:wallpaperColour" = [
-  { action = "activate", label = "apply", default = true, bind = "Return", after = "Close" },
-  { action = "menus:open", label = "open", bind = "Return", after = "Nothing" },
-  { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
+  { action = "menus:open", label = "fits", bind = "ctrl o", after = "Nothing" },
 ]
 "menus:omarchyBackgroundSelector" = [
   { action = "activate", label = "apply", default = true, bind = "Return", after = "Close" },
   { action = "menus:open", label = "open", bind = "Return", after = "Nothing" },
   { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
-]
-"menus:wallpaperCard" = [
-  { action = "details", label = "open", bind = "Return", after = "AsyncClearReload" },
-  { action = "fit", label = "use this fit", bind = "Return", after = "AsyncReload" },
-  { action = "menus:open", label = "open", bind = "Return", after = "Nothing" },
-  { action = "activate", label = "apply", default = true, bind = "Return", after = "Close" },
-  { action = "activate", label = "apply", bind = "ctrl Return", after = "Close" },
-  { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
+  { action = "menus:open", label = "fits", bind = "ctrl o", after = "Nothing" },
 ]
 "menus:wallpaperBrowse" = [
   { action = "menus:open", label = "open", default = true, bind = "Return", after = "Nothing" },
 ]
 "menus:wallpaperFacet" = [
   { action = "menus:open", label = "open", default = true, bind = "Return", after = "Nothing" },
+]
+"menus:wallpaperFits" = [
+  { action = "activate", label = "use this fit", default = true, bind = "Return", after = "AsyncReload" },
 ]
 "menus:wallpaperSettings" = [
   { action = "activate", label = "change", default = true, bind = "Return", after = "AsyncReload" },

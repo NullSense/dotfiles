@@ -3,7 +3,7 @@
      or fit): a 16:9 thumbnail (the entry's Icon: the painting's 640x360 tile.jpg
      or a fit's preview, loaded by walker into the GtkPicture) beside title and
      subtitle. The same file serves every picker list: the other
-     item_menus-wallpaper*.xml are links to it. -->
+     item_menus-*.xml are links to it. -->
 <interface>
   <requires lib="gtk" version="4.0"></requires>
   <object class="GtkBox" id="ItemBox">

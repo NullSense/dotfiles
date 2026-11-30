@@ -11,5 +11,5 @@ FixedOrder = true
 local W = dofile(os.getenv("HOME") .. "/.config/elephant/wallpaper/lib.lua")
 
 function GetEntries()
-  return W.settings_entries("wallpaperChoice")
+  return W.settings_entries()
 end

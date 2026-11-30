@@ -9,9 +9,6 @@ SearchPriority = { "keywords" }
 
 local W = dofile(os.getenv("HOME") .. "/.config/elephant/wallpaper/lib.lua")
 
-local MENUS = { card = "wallpaperCard", collection = "wallpaperCollection", browse = "wallpaperBrowse",
-                settings = "wallpaperSettings" }
-
 function GetEntries(query)
-  return W.home_entries(query, MENUS)
+  return W.home_entries(query)
 end

@@ -1,6 +1,6 @@
--- omarchy's Style → Background entry point: the same grid as the wallpaper picker
--- home (wallpaperHome), plus the current theme's own backgrounds, which apply
--- as-is. See ../wallpaper/lib.lua.
+-- omarchy's Style → Background entry point: the wallpaper picker's home list
+-- (wallpaperHome), plus the current theme's own backgrounds, which apply as-is.
+-- See ../wallpaper/lib.lua.
 Name = "omarchyBackgroundSelector"
 NamePretty = "Wallpapers"
 Cache = false
@@ -10,15 +10,16 @@ SearchPriority = { "keywords" }
 
 local W = dofile(os.getenv("HOME") .. "/.config/elephant/wallpaper/lib.lua")
 
-local MENUS = { card = "wallpaperCard", collection = "wallpaperCollection", browse = "wallpaperBrowse",
-                settings = "wallpaperSettings" }
-
 function GetEntries(query)
-  local entries = W.home_entries(query, MENUS)
+  local entries = W.home_entries(query)
   if query and query ~= "" then
     return entries
   end
-  local current = W.current()
+  local p = io.popen("readlink -f " .. W.sh(W.home .. "/.config/omarchy/current/background") .. " 2>/dev/null")
+  local current = p and p:read("*l") or ""
+  if p then
+    p:close()
+  end
   local tf = io.open(W.home .. "/.config/omarchy/current/theme.name", "r")
   local theme = tf and tf:read("*l") or nil
   if tf then

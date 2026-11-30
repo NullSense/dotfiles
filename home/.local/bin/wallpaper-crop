@@ -112,6 +112,7 @@ class Entry:
     movement: str = ""   # JSON list, from Wikidata P135 of the artist
     tags: str = ""       # JSON {"subject": [...], "mood": [...], "palette": [...], "clip", "stats"}
     meta: str = ""       # JSON from the harpe sidecar: museum, styles, keywords, url
+    genre: str = ""      # JSON list: subject-matter genres split out of the sidecar styles
 
     def boxes(self) -> dict:
         return json.loads(self.variants)
@@ -140,6 +141,27 @@ MOODS = {
     "Apocalyptic": "fire, destruction and catastrophe", "Brooding": "a dark, brooding scene",
     "Daylight": "clear bright daylight",
 }
+# Museum "styles" (Wikidata P135 movement + P136 genre, AIC style_titles…) mix
+# art movements with subject-matter genres. Genres get their own facet.
+GENRE_RE = re.compile(r"\b(landscape|marine|seascape|cityscape|portrait|still life|genre art|genre painting|"
+                      r"religious|history painting|battle|animal|vanitas|idyll|veduta|mythological|"
+                      r"allegor|interior|nude|figure painting|military)", re.I)
+MOVEMENT_ALIASES = {  # lower-case spelling → canonical label
+    "romantic painting": "Romanticism", "romantic art": "Romanticism", "romanticism": "Romanticism",
+    "german romanticism": "German Romanticism", "hudson river school": "Hudson River school",
+    "academic art": "Academic art", "academicism": "Academic art",
+}
+
+
+def split_styles(styles: list[str]) -> tuple[list[str], list[str]]:
+    movements, genres = [], []
+    for st in styles:
+        st = MOVEMENT_ALIASES.get(st.strip().lower(), st[:1].upper() + st[1:])
+        (genres if GENRE_RE.search(st) else movements).append(st)
+    dedup = lambda xs: list(dict.fromkeys(xs))
+    return dedup(movements), dedup(genres)
+
+
 STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "wallpaper"
 
 
@@ -236,12 +258,12 @@ class Movements:
         self.dirty = False
         self.failed: set[str] = set()
 
-    def _get(self, **params) -> dict:
+    def _get(self, api: str = API, **params) -> dict:
         import time
         import urllib.error
         import urllib.parse
         import urllib.request
-        url = self.API + "?" + urllib.parse.urlencode({**params, "format": "json"})
+        url = api + "?" + urllib.parse.urlencode({**params, "format": "json"})
         for attempt in range(4):
             time.sleep(0.5)  # stay well under Wikidata's anonymous rate limit
             try:
@@ -255,9 +277,37 @@ class Movements:
                     raise
                 time.sleep(float(exc.headers.get("Retry-After") or 5 * (attempt + 1)))
 
+    WIKIPEDIA = "https://en.wikipedia.org/w/api.php"
+
+    def _wikipedia_movements(self, artist: str) -> list[str]:
+        """The `movement` field of the artist's English Wikipedia infobox."""
+        pages = self._get(self.WIKIPEDIA, action="query", prop="revisions", rvprop="content",
+                          rvslots="main", rvsection=0, redirects=1, titles=artist)
+        page = next(iter(pages.get("query", {}).get("pages", {}).values()), {})
+        text = (page.get("revisions") or [{}])[0].get("slots", {}).get("main", {}).get("*", "")
+        m = re.search(r"^\|\s*movement\s*=[ \t]*([^\n|][^\n]*)$", text, re.M | re.I)
+        if not m:
+            return []
+        value = re.sub(r"<ref[^>]*?/>|<ref.*?</ref>|<!--.*?-->|\{\{[^}]*\}\}", "", m.group(1))
+        # [[Target|Label]] → Label, [[Target]] → Target; split on <br>, commas, bullets
+        value = re.sub(r"\[\[(?:[^|\]]*\|)?([^\]]+)\]\]", r"\1", value)
+        parts = re.split(r"<br\s*/?>|,|;|\*|\n", value)
+        return [p.strip() for p in parts if p.strip() and len(p.strip()) < 60]
+
     def of(self, artist: str) -> list[str]:
         if not artist or artist in self.failed:
             return []
+        entry = self.cache.get(artist)
+        if entry is not None and not entry["movements"] and not entry.get("wikipedia_checked"):
+            # Wikidata has no P135 for many painters (Matejko, Dahl, Danby…);
+            # fall back to the Wikipedia infobox once, and cache the outcome.
+            try:
+                entry["movements"] = self._wikipedia_movements(artist)
+                entry["wikipedia_checked"] = True
+                self.dirty = True
+            except OSError as exc:
+                print(f"wikipedia lookup failed for {artist}: {exc}", file=sys.stderr)
+                self.failed.add(artist)
         if artist not in self.cache:
             try:
                 hits = self._get(action="wbsearchentities", search=artist, language="en",
@@ -629,12 +679,14 @@ def enrich(out: Path, index: dict[str, Entry]) -> int:
     n = 0
     for e in index.values():
         styles = json.loads(e.meta).get("styles", []) if e.meta else []
-        # Museum style terms when the sidecar has them, else the artist's
+        # Museum movement terms when the sidecar has them, else the artist's
         # primary Wikidata movement (later P135 values are often noise).
-        mv = json.dumps([m[:1].upper() + m[1:] for m in styles[:2] or movements.of(e.artist)[:1]],
-                        ensure_ascii=False)
-        if e.movement != mv:
-            e.movement = mv
+        own, genres = split_styles(styles)
+        fallback, _ = split_styles(movements.of(e.artist))
+        mv = json.dumps((own or fallback)[:2], ensure_ascii=False)
+        gn = json.dumps(genres[:3], ensure_ascii=False)
+        if (e.movement, e.genre) != (mv, gn):
+            e.movement, e.genre = mv, gn
             n += 1
         if e.tags and '"clip"' in e.tags:
             continue

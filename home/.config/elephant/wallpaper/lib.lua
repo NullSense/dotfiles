@@ -61,6 +61,7 @@ function M.read_index()
       row.plan = decode(row.variants, {})
       row.tag = decode(row.tags, {})
       row.movements = decode(row.movement, {})
+      row.genres = decode(row.genre, {})
       row.info = decode(row.meta, {})
       row.stem = row.path:gsub("%.jpg$", "")
       table.insert(rows, row)
@@ -122,6 +123,9 @@ M.FACETS = {
   { key = "movement", label = "Movements", icon = "󱇂", values = function(r)
     return #r.movements > 0 and r.movements or { "Unclassified" }
   end },
+  { key = "genre", label = "Genres", icon = "󰉼", values = function(r)
+    return #r.genres > 0 and r.genres or {}
+  end },
   { key = "subject", label = "Subjects", icon = "󰋩", values = function(r)
     return r.tag.subject or {}
   end },
@@ -168,7 +172,7 @@ M.push = push
 -- Search keywords: everything a person might type to find this painting.
 local function keywords(r)
   local k = push({}, r.artist, r.year, r.title, M.era(r), r.info.museum)
-  for _, group in ipairs({ r.movements, r.tag.subject or {}, r.tag.mood or {}, r.tag.palette or {}, r.info.styles or {}, r.info.keywords or {} }) do
+  for _, group in ipairs({ r.movements, r.genres, r.tag.subject or {}, r.tag.mood or {}, r.tag.palette or {}, r.info.styles or {}, r.info.keywords or {} }) do
     for _, v in ipairs(group) do
       push(k, v)
     end

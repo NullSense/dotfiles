@@ -1,6 +1,4 @@
--- Paintings of a collection (most typical first), Favourites or Recent. Opened from
--- the home list, Browse (search) or a kind's collections; Esc goes back to where it
--- was opened from. See ../wallpaper/lib.lua.
+-- A searchable painting list from Favorites, Recent, All paintings or a collection.
 Name = "wallpaperCollection"
 NamePretty = "Paintings"
 Parent = "wallpaperHome"

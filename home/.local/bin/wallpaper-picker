@@ -1,7 +1,6 @@
 #!/bin/sh
-# Wallpaper picker: one searchable grid of paintings with shortcuts to Favourites,
-# Recent, Browse (collections) and Settings; Ctrl+O on a painting shows its fits and
-# the paintings most like it. Bound to SUPER+CTRL+SPACE
+# Wallpaper picker: Favorites, Recent, Collections and Settings. Type to search.
+# Enter opens fit choices and Ctrl+C opens copy presets. Bound to SUPER+CTRL+SPACE
 # (~/.config/hypr/lua/bindings.lua). Menus and keys: ~/.config/elephant/wallpaper/lib.lua;
 # theme ~/.config/walker/themes/wallpaper/; library from `wallpaper-crop`.
 
@@ -14,5 +13,4 @@ curl -sf --max-time 60 -H 'content-type: application/json' \
 
 wallpaper-crop --refresh-displays || exit $?
 
-exec omarchy-launch-walker -m menus:wallpaperHome -t wallpaper \
-  --width 1800 --minheight 720 --maxheight 720 "$@"
+exec omarchy-launch-walker --minheight 0 --maxheight 720 -m menus:wallpaperHome -t wallpaper "$@"

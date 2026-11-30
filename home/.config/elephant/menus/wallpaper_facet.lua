@@ -1,4 +1,4 @@
--- One kind's collections (Browse → Artists…), biggest first, searchable.
+-- One category's searchable collections, biggest first.
 -- See ../wallpaper/lib.lua.
 Name = "wallpaperFacet"
 NamePretty = "Collections"

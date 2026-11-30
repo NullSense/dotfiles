@@ -12,7 +12,6 @@
         <style>
           <class name="box-wrapper"></class>
         </style>
-        <property name="width-request">1800</property>
         <property name="overflow">hidden</property>
         <property name="orientation">horizontal</property>
         <property name="valign">center</property>
@@ -106,6 +105,7 @@
                 </child>
                 <child>
                   <object class="GtkBox" id="Preview">
+                    <property name="visible">false</property>
                     <property name="halign">center</property>
                     <property name="valign">center</property>
                     <style>

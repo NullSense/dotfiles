@@ -1,5 +1,4 @@
--- The wallpaper picker (wallpaper-picker, SUPER+CTRL+SPACE): shortcuts, then every
--- painting; typing searches paintings and collections. See ../wallpaper/lib.lua.
+-- Four shortcuts on open. Typing searches paintings and collections.
 Name = "wallpaperHome"
 NamePretty = "Wallpapers"
 Cache = false

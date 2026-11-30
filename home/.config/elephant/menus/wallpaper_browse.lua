@@ -1,7 +1,6 @@
--- Browse: one row per kind of collection (movements, artists, subjects, light & mood,
--- genres, palettes, eras); typing searches every collection. See ../wallpaper/lib.lua.
+-- All paintings and collection categories. Typing searches collection names.
 Name = "wallpaperBrowse"
-NamePretty = "Browse"
+NamePretty = "Collections"
 Parent = "wallpaperHome"
 Cache = false
 HideFromProviderlist = true

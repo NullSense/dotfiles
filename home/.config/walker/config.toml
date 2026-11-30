@@ -36,14 +36,14 @@ additional_theme_location  = "~/.local/share/omarchy/default/walker/themes/"
 "clipboard"          = { input = " Clipboard history…", list = "Empty" }
 "bookmarks"          = { input = " Bookmark…",          list = "" }
 "archlinuxpkgs"      = { input = " Arch package…",      list = "" }
-# Wallpaper picker (elephant menus wallpaper_*.lua, ~/.config/elephant/wallpaper/lib.lua;
-# keys in [providers.actions] below). Key hints show in the bar below.
-"menus:wallpaperHome" = { input = " Search paintings, artists, moods… or describe a scene  ·  Enter: apply  ·  Ctrl+O: fits  ·  Ctrl+C: copy", list = "Nothing matches" }
+# Wallpaper picker keys are defined with the provider actions below.
+"menus:wallpaperHome" = { input = " Search paintings or describe a scene", list = "Nothing matches" }
 "menus:omarchyBackgroundSelector" = { input = " Search paintings, artists, moods… or describe a scene", list = "Nothing matches" }
 "menus:wallpaperCollection" = { input = " Search these paintings…", list = "No paintings here yet" }
 "menus:wallpaperBrowse" = { input = " Search movements, artists, subjects, moods…", list = "No matching collection" }
 "menus:wallpaperFacet" = { input = " Search these collections…", list = "No matching collection" }
-"menus:wallpaperFits" = { input = " Fit to screen  ·  Enter: apply  ·  Esc: back", list = "" }
+"menus:wallpaperFits" = { input = " Set wallpaper  ·  Enter: apply  ·  Esc: back", list = "" }
+"menus:wallpaperShare" = { input = " Share painting  ·  Enter: copy  ·  Esc: back", list = "" }
 "menus:wallpaperSettings" = { input = " Wallpaper settings", list = "" }
 "menus:wallpaperChoice" = { input = " Choose…", list = "" }
 
@@ -85,39 +85,27 @@ provider = "websearch"
 prefix   = "$"
 provider = "clipboard"
 
-# Wallpaper picker: what every key does, and whether the picker stays open. Walker
-# runs the FIRST action listed for a key that the row has. Painting rows have
-# `activate` and a submenu (wallpaperFits), so Return applies them; collection,
-# kind and shortcut rows have only the submenu, so Return opens it.
-#   painting row   Enter    apply it with its fit, close
-#                  Ctrl+F   favourite, stay, cursor stays (AsyncReload + walker patch 0001)
-#                  Ctrl+O   its fits (wallpaperFits): Enter applies one and stays, ✓ moves
-#   shortcut / collection / kind row   Enter   open it
-#   setting        Enter   change it in place, stay; Change every / Cycle from open
-#                  their choices (Enter picks, stays, the tick moves)
-#   Esc            back along the path taken, onto the row left (walker patches 0002/0003)
-# The painting-list key table is the same for the three painting lists.
+# Enter opens a row's submenu. On paintings, Ctrl+O also opens Fits,
+# Ctrl+C opens Share, and Ctrl+F toggles Favorite. Esc goes back.
 [providers.actions]
 "menus:wallpaperHome" = [
-  { action = "activate", label = "apply", default = true, bind = "Return", after = "Close" },
-  { action = "menus:open", label = "open", bind = "Return", after = "Nothing" },
-  { action = "share", label = "copy", bind = "ctrl c", after = "Nothing" },
-  { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
-  { action = "menus:open", label = "fits", bind = "ctrl o", after = "Nothing" },
+  { action = "menus:open", label = "open", default = true, bind = "Return", after = "Nothing" },
+  { action = "share", label = "share", bind = "ctrl c", after = "Nothing" },
+  { action = "favorite", label = "favorite", bind = "ctrl f", after = "AsyncReload" },
+  { action = "menus:open", label = "set wallpaper", bind = "ctrl o", after = "Nothing" },
 ]
 "menus:wallpaperCollection" = [
-  { action = "activate", label = "apply", default = true, bind = "Return", after = "Close" },
-  { action = "menus:open", label = "open", bind = "Return", after = "Nothing" },
-  { action = "share", label = "copy", bind = "ctrl c", after = "Nothing" },
-  { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
-  { action = "menus:open", label = "fits", bind = "ctrl o", after = "Nothing" },
+  { action = "menus:open", label = "set wallpaper", default = true, bind = "Return", after = "Nothing" },
+  { action = "share", label = "share", bind = "ctrl c", after = "Nothing" },
+  { action = "favorite", label = "favorite", bind = "ctrl f", after = "AsyncReload" },
+  { action = "menus:open", label = "set wallpaper", bind = "ctrl o", after = "Nothing" },
 ]
 "menus:omarchyBackgroundSelector" = [
   { action = "activate", label = "apply", default = true, bind = "Return", after = "Close" },
-  { action = "menus:open", label = "open", bind = "Return", after = "Nothing" },
-  { action = "share", label = "copy", bind = "ctrl c", after = "Nothing" },
-  { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
-  { action = "menus:open", label = "fits", bind = "ctrl o", after = "Nothing" },
+  { action = "menus:open", label = "open", default = true, bind = "Return", after = "Nothing" },
+  { action = "share", label = "share", bind = "ctrl c", after = "Nothing" },
+  { action = "favorite", label = "favorite", bind = "ctrl f", after = "AsyncReload" },
+  { action = "menus:open", label = "set wallpaper", bind = "ctrl o", after = "Nothing" },
 ]
 "menus:wallpaperBrowse" = [
   { action = "menus:open", label = "open", default = true, bind = "Return", after = "Nothing" },
@@ -126,11 +114,14 @@ provider = "clipboard"
   { action = "menus:open", label = "open", default = true, bind = "Return", after = "Nothing" },
 ]
 "menus:wallpaperFits" = [
-  { action = "activate", label = "use this fit", default = true, bind = "Return", after = "AsyncReload" },
+  { action = "activate", label = "apply", default = true, bind = "Return", after = "AsyncReload" },
+]
+"menus:wallpaperShare" = [
+  { action = "activate", label = "copy", default = true, bind = "Return", after = "Nothing" },
 ]
 "menus:wallpaperSettings" = [
   { action = "activate", label = "change", default = true, bind = "Return", after = "AsyncReload" },
-  { action = "menus:open", label = "choose", bind = "Return", after = "Nothing" },
+  { action = "menus:open", label = "choose", default = true, bind = "Return", after = "Nothing" },
 ]
 "menus:wallpaperChoice" = [
   { action = "activate", label = "choose", default = true, bind = "Return", after = "AsyncReload" },

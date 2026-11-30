@@ -10,7 +10,18 @@
     <property name="orientation">horizontal</property>
     <property name="spacing">14</property>
     <child>
-      <object class="GtkOverlay">
+      <object class="GtkImage" id="ItemSymbolicIcon">
+        <style><class name="item-symbolic-icon"/></style>
+        <property name="visible">false</property>
+        <property name="width-request">40</property>
+        <property name="height-request">34</property>
+        <property name="pixel-size">24</property>
+        <property name="valign">center</property>
+      </object>
+    </child>
+    <child>
+      <object class="GtkOverlay" id="ItemPictureSlot">
+        <property name="visible">false</property>
         <property name="width-request">160</property>
         <property name="height-request">90</property>
         <property name="halign">start</property>
@@ -18,7 +29,7 @@
         <child type="overlay">
           <object class="GtkPicture" id="ItemImage">
             <style><class name="item-image"/></style>
-            <property name="content-fit">contain</property>
+            <property name="content-fit">scale-down</property>
             <property name="can-shrink">true</property>
             <property name="width-request">160</property>
             <property name="height-request">90</property>

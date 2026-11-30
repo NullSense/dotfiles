@@ -1,30 +1,10 @@
 /* Wallpaper picker (wallpaper-picker → walker -t wallpaper): omarchy-default
-   look and palette, plus visible metadata rows and a framed 16:9 preview.
+   look and palette, with compact icon rows and borderless painting previews.
    Relative to the live ~/.config/walker/themes/wallpaper/ path. */
 @import "../../../../.local/share/omarchy/default/walker/themes/omarchy-default/style.css";
 
-.item-text {
-  font-size: 17px;
-}
-
-.item-subtext {
-  font-size: 13px;
-  min-height: 0;
-  margin-top: 4px;
-  opacity: 0.65;
-}
-
-.item-text-box {
-  padding: 10px 0;
-}
-
-.preview {
-  border: 2px solid @border;
-}
-
-/* Picker list rows (item_menus-wallpaper*.xml): thumbnail + title/subtitle. */
 .item-box.tile {
-  padding: 6px 8px;
+  padding: 7px 10px;
 }
 
 .tile .item-image {
@@ -44,6 +24,7 @@
 .tile .item-subtext {
   font-size: 12px;
   margin-top: 3px;
+  opacity: 0.65;
 }
 
 child:selected .item-box.tile {

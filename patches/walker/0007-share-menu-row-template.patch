@@ -1,0 +1,227 @@
+diff --git a/src/data.rs b/src/data.rs
+index 07a37b7..53df42a 100644
+--- a/src/data.rs
++++ b/src/data.rs
+@@ -8,14 +8,14 @@ use crate::protos::generated_proto::subscribe::SubscribeResponse;
+ use crate::providers::PROVIDERS;
+ use crate::state::{
+     get_action_menu_query, get_async_after, get_current_prefix, get_current_set, get_error,
+-    get_prefix_provider, get_provider, is_actions_menu, is_connected, is_connecting, is_dmenu,
++    get_prefix_provider, get_provider, get_query, is_actions_menu, is_connected, is_connecting, is_dmenu,
+     is_emergency, is_index, is_service, set_async_after, set_current_prefix, set_error,
+     set_global_provider_actions, set_global_provider_state, set_is_connected, set_is_connecting,
+     set_is_emergency, set_is_visible, set_prefix_provider, set_provider, set_query,
+ };
+ use crate::ui::window::{
+-    check_error, handle_changed_items, reset_actions_menu, set_input_text, set_keybind_hint,
+-    with_window,
++    apply_provider_placeholders, check_error, handle_changed_items, reset_actions_menu,
++    set_input_text, set_keybind_hint, with_window,
+ };
+ use crate::{QueryResponseObject, send_message};
+ use gtk4::glib::Object;
+@@ -85,12 +85,18 @@ thread_local! {
+     static RESELECT_AFTER_RELOAD: Cell<Option<u32>> = const { Cell::new(None) };
+ }
+ 
++struct MenuHistoryEntry {
++    provider: String,
++    query: String,
++    position: u32,
++}
++
+ thread_local! {
+-    // Submenu navigation history: (menu, selected position) for each menu left by
++    // Submenu navigation history for each menu left by
+     // opening a submenu. Back (menus:parent, Escape) returns along this path, to the
+     // menu actually come from and the item left there; elephant's static `Parent`
+     // is only the fallback when there is no history (the window opened on a submenu).
+-    static NAV_STACK: std::cell::RefCell<Vec<(String, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
++    static NAV_STACK: RefCell<Vec<MenuHistoryEntry>> = const { RefCell::new(Vec::new()) };
+     // The next provider switch is elephant answering a fallback menus:parent.
+     static PARENT_PENDING: Cell<bool> = const { Cell::new(false) };
+ }
+@@ -183,13 +189,14 @@ mod tests {
+ 
+ /// Back along the navigation history; false when there is none.
+ fn go_back() -> bool {
+-    let Some((menu, pos)) = NAV_STACK.with(|s| s.borrow_mut().pop()) else {
++    let Some(entry) = NAV_STACK.with(|s| s.borrow_mut().pop()) else {
+         return false;
+     };
+-    RESELECT_AFTER_RELOAD.set(Some(pos));
++    RESELECT_AFTER_RELOAD.set(Some(entry.position));
+     set_global_provider_actions(None);
+-    set_provider(menu);
+-    set_input_text("");
++    set_provider(entry.provider);
++    apply_provider_placeholders();
++    set_input_text(&entry.query);
+     true
+ }
+ 
+@@ -200,16 +207,19 @@ pub fn clear_nav_stack() {
+ }
+ 
+ /// Elephant switched the provider from `from` to `to`: opening a submenu pushes
+-/// `from` and its position onto the history (a menu may be visited again deeper
++/// `from`, its query and its position onto the history (a menu may be visited again deeper
+ /// down: card → collection → card). A fallback parent switch pushes nothing.
+ fn navigate(from: String, to: &str) {
+     if PARENT_PENDING.take() {
+         return;
+     }
+-    let pos = with_window(|w| w.selection.selected());
+-
+     if !from.is_empty() && from != to {
+-        NAV_STACK.with(|s| s.borrow_mut().push((from, pos)));
++        let entry = MenuHistoryEntry {
++            provider: from,
++            query: get_query(),
++            position: with_window(|w| w.selection.selected()),
++        };
++        NAV_STACK.with(|s| s.borrow_mut().push(entry));
+     }
+ }
+ 
+@@ -494,6 +504,7 @@ fn listen_menus_loop() -> Result<(), Box<dyn std::error::Error>> {
+                     set_global_provider_actions(None);
+                     navigate(get_provider(), &resp.value);
+                     set_provider(resp.value);
++                    apply_provider_placeholders();
+ 
+                     with_window(|w| {
+                         set_input_text("");
+diff --git a/src/main.rs b/src/main.rs
+index abb44ca..119866e 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -67,8 +67,8 @@ use crate::state::{
+ };
+ use crate::theme::{setup_css, setup_css_provider, setup_themes};
+ use crate::ui::window::{
+-    check_error, handle_grid_setting, quit, set_input_text, set_keybind_hint, set_placeholder_text,
+-    setup_window, with_window,
++    apply_provider_placeholders, check_error, handle_grid_setting, quit, set_input_text,
++    set_keybind_hint, set_placeholder_text, setup_window, with_window,
+ };
+ 
+ static GLOBAL_DMENU_SENDER: RwLock<Option<Sender<String>>> = RwLock::new(None);
+@@ -686,13 +686,7 @@ fn activate(app: &Application) {
+ }
+ 
+ fn apply_flag_logic() {
+-    let cfg = get_config();
+-    let provider = get_provider();
+-    let provider = if provider.is_empty() {
+-        "default"
+-    } else {
+-        provider.as_str()
+-    };
++    apply_provider_placeholders();
+ 
+     with_window(|w| {
+         if is_input_only() {
+@@ -700,16 +694,6 @@ fn apply_flag_logic() {
+             w.keybinds.set_visible(false);
+         }
+ 
+-        if let Some(placeholders) = &cfg.placeholders
+-            && let Some(placeholder) = placeholders.get(provider)
+-        {
+-            set_placeholder_text(&placeholder.input);
+-
+-            if let Some(p) = w.placeholder.as_ref() {
+-                p.set_text(&placeholder.list)
+-            }
+-        }
+-
+         if !get_placeholder().is_empty()
+             && let Some(input) = &w.input
+         {
+diff --git a/src/providers/mod.rs b/src/providers/mod.rs
+index 1e98fdd..887ae32 100644
+--- a/src/providers/mod.rs
++++ b/src/providers/mod.rs
+@@ -190,6 +190,18 @@ pub fn shared_image_transformer(b: &Builder, _: &ListItem, item: &Item) {
+         }
+     }
+ 
++    let has_file = Path::new(&item.icon).is_absolute();
++    if let Some(symbol) = b.object::<Image>("ItemSymbolicIcon") {
++        let has_symbol = !item.icon.is_empty() && !is_text && !has_file;
++        symbol.set_visible(has_symbol);
++        if has_symbol {
++            symbol.set_icon_name(Some(&item.icon));
++        }
++    }
++    if let Some(slot) = b.object::<gtk4::Overlay>("ItemPictureSlot") {
++        slot.set_visible(has_file);
++    }
++
+     if let Some(image) = b.object::<Image>("ItemImage") {
+         image.set_visible(true);
+         if is_text {
+@@ -223,7 +235,7 @@ pub fn shared_image_transformer(b: &Builder, _: &ListItem, item: &Item) {
+             return;
+         }
+ 
+-        if item.icon.is_empty() {
++        if !has_file {
+             image.set_visible(false);
+             return;
+         }
+diff --git a/src/theme/mod.rs b/src/theme/mod.rs
+index 1d7b305..bd27b46 100644
+--- a/src/theme/mod.rs
++++ b/src/theme/mod.rs
+@@ -69,6 +69,7 @@ pub fn setup_themes(elephant: bool, theme: String, is_service: bool) {
+         "style.scss".to_string(),
+         "style.css".to_string(),
+         "preview.xml".to_string(),
++        "item_menus.xml".to_string(),
+     ];
+ 
+     let combined = if elephant {
+@@ -157,6 +158,15 @@ fn setup_theme_from_path(path: PathBuf, files: &Vec<String>) -> Option<Theme> {
+ 
+     for file in files {
+         match file.as_str() {
++            "item_menus.xml" => {
++                if let Some(layout) = read_file(file) {
++                    for (provider, item) in &mut theme.items {
++                        if provider.starts_with("menus:") {
++                            *item = layout.clone();
++                        }
++                    }
++                }
++            }
+             "item.xml" => {
+                 if let Some(s) = read_file(file) {
+                     theme.items.insert("default".to_string(), s);
+diff --git a/src/ui/window.rs b/src/ui/window.rs
+index 1432866..b4b3344 100644
+--- a/src/ui/window.rs
++++ b/src/ui/window.rs
+@@ -1760,6 +1760,21 @@ pub fn handle_changed_items() {
+     });
+ }
+ 
++pub fn apply_provider_placeholders() {
++    let provider = get_provider();
++    let provider = if provider.is_empty() { "default" } else { &provider };
++    if let Some(placeholders) = &get_config().placeholders
++        && let Some(placeholder) = placeholders.get(provider)
++    {
++        set_placeholder_text(&placeholder.input);
++        with_window(|w| {
++            if let Some(label) = w.placeholder.as_ref() {
++                label.set_text(&placeholder.list);
++            }
++        });
++    }
++}
++
+ pub fn set_placeholder_text(text: &str) {
+     with_window(|w| {
+         if let Some(input) = &w.input {

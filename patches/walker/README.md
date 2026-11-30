@@ -52,6 +52,13 @@ template falls back to the built-in one. Each launcher opening also refreshes th
 connection hint, so switching to another theme after Elephant connects leaves the
 full width available for the list and preview.
 
+## 0007: share a row template and restore the search on Back
+
+The theme's `item_menus.xml` sets the default for menus, with optional per-menu
+overrides. The wallpaper template centers artwork in a fixed tile and uses a
+native symbolic icon for navigation and settings. Back restores the query and
+selection of the menu that opened the submenu.
+
 ## Install
 
 Installed as `~/.local/bin/walker` (ahead of `/usr/bin/walker` from walker-bin
@@ -67,7 +74,8 @@ After a walker-bin upgrade, rebuild against the new tag (or delete
     # the series, in order (named, not globbed: superseded patch files may linger here)
     for p in 0001-keep-selection-on-async-reload 0002-reachable-hints-and-back-navigation-cursor \
              0003-esc-follows-navigation-history 0004-hold-activations-while-querying \
-             0005-native-image-preview 0006-load-theme-preview-and-refresh-status; do
+             0005-native-image-preview 0006-load-theme-preview-and-refresh-status \
+             0007-share-menu-row-template; do
       git -C "$root/walker" apply ~/.dotfiles/patches/walker/$p.patch
     done
     CARGO_TARGET_DIR="$root/target" cargo build --release --locked --manifest-path "$root/walker/Cargo.toml"

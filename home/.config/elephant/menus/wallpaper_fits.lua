@@ -1,8 +1,6 @@
--- A painting's full and smart fits (Ctrl+O), each with its preview.
--- Enter applies a fit and the picker stays.
--- See ../wallpaper/lib.lua.
+-- Full and Smart with previews. Enter applies the highlighted fit.
 Name = "wallpaperFits"
-NamePretty = "Fit to screen"
+NamePretty = "Set wallpaper"
 Parent = "wallpaperHome"
 Cache = false
 HideFromProviderlist = true

@@ -1,16 +1,6 @@
--- The wallpaper picker's Elephant menus (~/.config/elephant/menus/wallpaper_*.lua and
--- omarchy_background_selector.lua): a thin adapter over the `wallpaper` package
--- (~/Programming/wallpaper). Every screen asks `wallpaper-crop --query …` for JSON and
--- maps it to entries; search, ranking, collections and fits are decided there, not here.
--- Loaded with dofile(); lives outside menus/ so elephant doesn't treat it as a menu.
---
---   wallpaperHome: ★ Favourites, Recent → wallpaperCollection · Browse → wallpaperBrowse
---     (kinds) → wallpaperFacet (a kind's collections) → wallpaperCollection ·
---     Settings → wallpaperSettings → wallpaperChoice · then every painting.
---   omarchyBackgroundSelector (omarchy's Style → Background) = the home list + the
---     current theme's own backgrounds.
--- Painting rows: Enter applies it with its fit, Ctrl+C copies it, Ctrl+F stars it, Ctrl+O opens wallpaperFits
--- (Enter applies a fit and stays). Keys: walker config.toml [providers.actions].
+-- Map the wallpaper-crop catalog and actions to Elephant menu entries.
+-- Home opens lists, Collections or Settings. Painting rows open Fits with
+-- Enter or Ctrl+O and Share with Ctrl+C. Walker config.toml defines the bindings.
 
 local M = {}
 
@@ -114,17 +104,25 @@ local function image(e, file)
   return e
 end
 
+local function submenu_row(text, icon, menu, value, detail)
+  return { Text = text, Icon = icon, SubMenu = menu, Value = value, Subtext = detail }
+end
+
+local function action_row(text, icon, command, detail, value)
+  return { Text = text, Icon = icon, Actions = { activate = command }, Subtext = detail, Value = value }
+end
+
 function M.painting(r)
-  local src = M.sh(r.source)
-  return image({ Text = (r.marker or "") .. r.title, Subtext = r.byline, Value = tagged("p", r.source), Icon = r.tile,
-                 SubMenu = "wallpaperFits",
-                 Actions = { activate = CLI .. " --set auto " .. src, favorite = CLI .. " --fav " .. src,
-                             share = CLI .. " --share " .. src } }, r.preview)
+  local row = submenu_row((r.marker or "") .. r.title, r.tile, "wallpaperFits", tagged("p", r.source), r.byline)
+  row.Actions = {
+    favorite = CLI .. " --fav " .. M.sh(r.source),
+    share = "elephant menu wallpaperShare",
+  }
+  return image(row, r.preview)
 end
 
 local function collection(c)
-  return image({ Text = c.name, Subtext = c.meta, Value = tagged("c", c.spec), SubMenu = "wallpaperCollection",
-                 Icon = c.image }, c.preview)
+  return image(submenu_row(c.name, c.image, "wallpaperCollection", tagged("c", c.spec), c.meta), c.preview)
 end
 
 local function add_all(entries, items, row)
@@ -134,45 +132,42 @@ end
 
 -- ── screens ──────────────────────────────────────────────────────────────────
 
--- Home: shortcuts, then every painting; typing searches (matching collections first).
+local function list_row(text, icon, list)
+  return submenu_row(text, icon, "wallpaperCollection", tagged("c", "list\t" .. list))
+end
+
 function M.home_entries(query)
   if query and query ~= "" then
     local res = M.query("search", nil, query) or {}
     local entries = add_all({}, res.collections, collection)
     return ranked(add_all(entries, res.paintings, M.painting), query)
   end
-  local d = M.query("paintings") or {}
-  local rows = d.paintings or {}
-  local fav, cur
-  for _, r in ipairs(rows) do fav, cur = fav or (r.favourite and r), cur or (r.current and r) end
-  local entries = {}
-  local function shortcut(text, sub, value, menu, r)
-    table.insert(entries, image({ Text = text, Subtext = sub, Value = value, SubMenu = menu,
-                                  Icon = r and r.tile }, r and r.preview))
-  end
-  if (d.favorites or 0) > 0 then
-    shortcut("★  Favourites", count(d.favorites, "painting") .. "  ·  Ctrl+F on any painting",
-             tagged("c", "list\tfavorites"), "wallpaperCollection", fav)
-  end
-  if (d.recent or 0) > 0 then
-    shortcut("󰋚  Recent", count(d.recent, "painting") .. " applied lately", tagged("c", "list\trecent"),
-             "wallpaperCollection", cur)
-  end
-  shortcut("󰉋  Browse", count(d.collections or 0, "collection") .. "  ·  movements, artists, subjects, moods…",
-           tagged("s", "browse"), "wallpaperBrowse", rows[1])
-  shortcut("  Settings", "auto-cycle, interval, cycle modes, library", tagged("s", "settings"),
-           "wallpaperSettings", cur)
-  return add_all(entries, rows, M.painting)
+  return {
+    list_row("Favorites", "starred-symbolic", "favorites"),
+    list_row("Recent", "document-open-recent-symbolic", "recent"),
+    submenu_row("Collections", "view-grid-symbolic", "wallpaperBrowse"),
+    submenu_row("Settings", "preferences-system-symbolic", "wallpaperSettings"),
+  }
 end
 
--- Browse: one row per kind of collection; typing searches every collection.
+local KIND_ICONS = {
+  movement = "applications-graphics-symbolic",
+  artist = "system-users-symbolic",
+  subject = "image-x-generic-symbolic",
+  mood = "weather-clear-symbolic",
+  genre = "view-list-symbolic",
+  palette = "color-select-symbolic",
+  era = "x-office-calendar-symbolic",
+}
+
+-- One row per category. Typing searches all collection names.
 function M.browse_entries(query)
   if query and query ~= "" then
     return ranked(add_all({}, M.query("collections", nil, query), collection), query)
   end
-  return add_all({}, M.query("kinds"), function(k)
-    return image({ Text = k.label, Subtext = k.meta .. "  ·  " .. (k.names or ""), Value = k.key,
-                   SubMenu = "wallpaperFacet", Icon = k.image }, k.preview)
+  local entries = { list_row("All paintings", "image-x-generic-symbolic", "all") }
+  return add_all(entries, M.query("kinds"), function(k)
+    return submenu_row(k.label, KIND_ICONS[k.key], "wallpaperFacet", k.key, k.meta)
   end)
 end
 
@@ -191,15 +186,23 @@ function M.collection_entries(query)
   return ranked(add_all({}, shelf and shelf.rows, M.painting), query)
 end
 
--- A painting's fits (Ctrl+O on it): Enter applies one, the picker stays, ✓ moves.
-local FITS_PARENTS = { "wallpaperHome", "wallpaperCollection", "omarchyBackgroundSelector" }
+local PAINTING_PARENTS = { "wallpaperHome", "wallpaperCollection", "omarchyBackgroundSelector" }
 
 function M.fit_entries()
-  local source = M.fresh(FITS_PARENTS, "p")
+  local source = M.fresh(PAINTING_PARENTS, "p")
   local fits = source ~= "" and M.query("fits", source) or nil
   return add_all({}, fits, function(f)
-    return image({ Text = f.label .. (f.selected and "  ✓" or ""), Subtext = f.note, Value = f.key, Icon = f.tile,
-                   Actions = { activate = CLI .. " --set " .. f.key .. " " .. M.sh(source) } }, f.preview)
+    local command = CLI .. " --set " .. M.sh(f.key) .. " " .. M.sh(source)
+    return image(action_row(f.label .. (f.selected and "  ✓" or ""), f.tile, command, f.note, f.key), f.preview)
+  end)
+end
+
+function M.share_entries()
+  local source = M.fresh(PAINTING_PARENTS, "p")
+  local choices = source ~= "" and M.query("share", source) or nil
+  return add_all({}, choices, function(choice)
+    local command = CLI .. " --share " .. M.sh(source) .. " --share-preset " .. M.sh(choice.key)
+    return action_row(choice.label, choice.icon, command, choice.detail, choice.key)
   end)
 end
 
@@ -231,9 +234,10 @@ function M.settings_entries()
   local favourites = s.pool ~= "all"
   local function onoff(b) return b and "On" or "Off" end
   local entries = {}
-  local function add(text, sub, action, choice)
-    table.insert(entries, { Text = text, Subtext = sub, Actions = action and { activate = action } or nil,
-                            Value = choice and tagged("s", choice), SubMenu = choice and "wallpaperChoice" })
+  local function add(text, icon, sub, action, choice)
+    local row = choice and submenu_row(text, icon, "wallpaperChoice", tagged("s", choice), sub)
+      or action_row(text, icon, action, sub)
+    table.insert(entries, row)
   end
   local at
   if cycling then
@@ -242,14 +246,14 @@ function M.settings_entries()
     local usec = t[1] and tonumber(t[1].next)
     at = usec and os.date("%H:%M", math.floor(usec / 1e6)) or nil
   end
-  add("󰑖  Auto-cycle: " .. onoff(cycling),
+  add("Auto-cycle: " .. onoff(cycling), "media-playlist-repeat-symbolic",
       (cycling and ("every " .. interval .. ", next at " .. (at or "soon")) or ("a new painting every " .. interval))
         .. "  ·  desktop, lock and login stay in sync",
       "systemctl --user " .. (cycling and "disable" or "enable") .. " --now wallpaper-cycle.timer")
-  add("󰔛  Change every: " .. interval, "how often auto-cycle shows a new painting  ·  Enter: choose",
+  add("Change every: " .. interval, "alarm-symbolic", "how often auto-cycle shows a new painting",
       nil, "interval")
-  add("󰕲  Cycle from: " .. (favourites and "Favourites" or "Whole library"),
-      (now.pool_size and count(now.pool_size, "painting") .. "  ·  " or "") .. "Enter: choose",
+  add("Cycle from: " .. (favourites and "Favorites" or "Whole library"), "view-grid-symbolic",
+      now.pool_size and count(now.pool_size, "painting"),
       nil, "pool")
   local tod = "pick paintings whose light fits the hour"
   if now.band then
@@ -257,20 +261,21 @@ function M.settings_entries()
                         now.fitting, now.pool_size, favourites and "favourites" or "paintings")
       .. (now.time_filters and "" or " (too few, so all are used)")
   end
-  add("󰥔  Time of day: " .. onoff(s.time_of_day), tod,
+  add("Time of day: " .. onoff(s.time_of_day), "weather-clear-night-symbolic", tod,
       CLI .. " --cycle time-of-day | grep -q '\"time_of_day\": true' && " .. CLI .. " --random; true")
-  add("󰘖  Spread out: " .. onoff(s.spread),
+  add("Spread out: " .. onoff(s.spread), "media-playlist-shuffle-symbolic",
       now.held_back and string.format("skips paintings too like the last %d shown  ·  %d of %d held back now",
                                       now.recent, now.held_back, now.pool_size)
                     or "skip paintings too like the last 5 shown",
       CLI .. " --cycle spread")
-  add("󰏘  Theme accent: " .. onoff(s.accent), "window borders take a colour from the wallpaper (off restores the theme's)",
+  add("Theme accent: " .. onoff(s.accent), "color-select-symbolic",
+      "window borders take a colour from the wallpaper (off restores the theme's)",
       CLI .. " --cycle accent")
   local sharpness = (s.settings or {}).view_scale or "auto"
   add("Preview sharpness: " .. (sharpness == "auto" and "Auto (2× on 4K)" or sharpness .. "×"),
-      "thumbnail and preview scale  ·  Enter: choose", nil, "view_scale")
-  add("󰒭  Next painting now", "what auto-cycle would show next, with the modes above", CLI .. " --random")
-  add("󰑓  Refresh library", "new paintings in ~/Pictures/wallpapers/originals are added automatically; this checks now",
+      "zoom-in-symbolic", "thumbnail and preview scale", nil, "view_scale")
+  add("Next painting now", "media-skip-forward-symbolic", "show the next painting from auto-cycle", CLI .. " --random")
+  add("Refresh library", "view-refresh-symbolic", "check ~/Pictures/wallpapers/originals for new paintings",
       "systemctl --user start --no-block wallpaper-crop.service")
   return entries
 end
@@ -282,7 +287,7 @@ function M.choice_entries()
   local mode = cycle_status()
   local options, current, cmd = {}, nil, nil
   if key == "pool" then
-    options = { { "favorites", "Favourites", "only paintings you starred (Ctrl+F)" },
+    options = { { "favorites", "Favorites", "only paintings you starred (Ctrl+F)" },
                 { "all", "Whole library", "every painting" } }
     current = mode.pool or "favorites"
     cmd = function(v) return CLI .. " --cycle pool=" .. v .. " >/dev/null && " .. CLI .. " --random" end
@@ -301,7 +306,7 @@ function M.choice_entries()
     cmd = function(v) return CLI .. " --cycle interval=" .. v end
   end
   return add_all({}, options, function(o)
-    return { Text = (current == o[1] and "✓ " or "   ") .. o[2], Subtext = o[3], Actions = { activate = cmd(o[1]) } }
+    return action_row(o[2], current == o[1] and "object-select-symbolic" or "radio-symbolic", cmd(o[1]), o[3])
   end)
 end
 

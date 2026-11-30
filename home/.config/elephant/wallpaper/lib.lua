@@ -19,9 +19,9 @@ local function run(cmd)
 end
 
 -- `wallpaper-crop --query what [--arg arg] [--text text]`, decoded (nil on null/failure).
-function M.query(what, arg, text)
-  local out = run(CLI .. " --query " .. what .. (arg and " --arg " .. M.sh(arg) or "")
-                  .. ((text and text ~= "") and " --text " .. M.sh(text) or ""))
+local function query_catalog(what, arg, text)
+  local out = run(CLI .. " --query " .. what .. (arg and " --arg=" .. M.sh(arg) or "")
+                  .. ((text and text ~= "") and " --text=" .. M.sh(text) or ""))
   return out ~= "" and jsonDecode(out) or nil
 end
 
@@ -112,43 +112,19 @@ local function action_row(text, icon, command, detail, value)
   return { Text = text, Icon = icon, Actions = { activate = command }, Subtext = detail, Value = value }
 end
 
-function M.painting(r)
-  local row = submenu_row((r.marker or "") .. r.title, r.tile, "wallpaperFits", tagged("p", r.source), r.byline)
-  row.Actions = {
-    favorite = CLI .. " --fav " .. M.sh(r.source),
-    share = "elephant menu wallpaperShare",
-  }
-  return image(row, r.preview)
-end
-
-local function collection(c)
-  return image(submenu_row(c.name, c.image, "wallpaperCollection", tagged("c", c.spec), c.meta), c.preview)
-end
-
 local function add_all(entries, items, row)
   for _, x in ipairs(items or {}) do table.insert(entries, row(x)) end
   return entries
 end
 
--- ── screens ──────────────────────────────────────────────────────────────────
-
-local function list_row(text, icon, list)
-  return submenu_row(text, icon, "wallpaperCollection", tagged("c", "list\t" .. list))
-end
-
-function M.home_entries(query)
-  if query and query ~= "" then
-    local res = M.query("search", nil, query) or {}
-    local entries = add_all({}, res.collections, collection)
-    return ranked(add_all(entries, res.paintings, M.painting), query)
-  end
-  return {
-    list_row("Favorites", "starred-symbolic", "favorites"),
-    list_row("Recent", "document-open-recent-symbolic", "recent"),
-    submenu_row("Collections", "view-grid-symbolic", "wallpaperBrowse"),
-    submenu_row("Settings", "preferences-system-symbolic", "wallpaperSettings"),
-  }
-end
+-- ── gallery ──────────────────────────────────────────────────────────────────
+local SHORTCUTS = {
+  favorites = { icon = "starred-symbolic", menu = "wallpaperCollection", list = "favorites" },
+  recent = { icon = "document-open-recent-symbolic", menu = "wallpaperCollection", list = "recent" },
+  collections = { icon = "view-grid-symbolic", menu = "wallpaperBrowse" },
+  settings = { icon = "preferences-system-symbolic", menu = "wallpaperSettings" },
+  all = { icon = "image-x-generic-symbolic", menu = "wallpaperCollection", list = "all" },
+}
 
 local KIND_ICONS = {
   movement = "applications-graphics-symbolic",
@@ -160,37 +136,57 @@ local KIND_ICONS = {
   era = "x-office-calendar-symbolic",
 }
 
--- One row per category. Typing searches all collection names.
-function M.browse_entries(query)
-  if query and query ~= "" then
-    return ranked(add_all({}, M.query("collections", nil, query), collection), query)
+local function gallery_row(r, page)
+  local art = r.image_ref ~= "" and r.image_ref or nil
+  local tile = art and page.thumbnail_dir .. "/" .. art
+  local row
+  if r.kind == "painting" then
+    row = submenu_row(r.text, tile, "wallpaperFits", tagged("p", r.ref), r.detail)
+    row.Actions = {
+      favorite = CLI .. " --fav " .. M.sh(r.ref),
+      share = "elephant menu wallpaperShare",
+    }
+  elseif r.kind == "collection" then
+    row = submenu_row(r.text, tile, "wallpaperCollection", tagged("c", r.ref), r.detail)
+  elseif r.kind == "facet" then
+    row = submenu_row(r.text, KIND_ICONS[r.ref], "wallpaperFacet", r.ref, r.detail)
+  else
+    local shortcut = SHORTCUTS[r.ref]
+    local value = shortcut.list and tagged("c", "list\t" .. shortcut.list)
+    row = submenu_row(r.text, shortcut.icon, shortcut.menu, value, r.detail)
   end
-  local entries = { list_row("All paintings", "image-x-generic-symbolic", "all") }
-  return add_all(entries, M.query("kinds"), function(k)
-    return submenu_row(k.label, KIND_ICONS[k.key], "wallpaperFacet", k.key, k.meta)
-  end)
+  return image(row, art and page.preview_dir .. "/" .. art)
 end
 
--- One kind's collections (biggest first), searchable.
+local function gallery(page, query)
+  local result = query_catalog("picker", page, query) or {}
+  return ranked(add_all({}, result.rows, function(r) return gallery_row(r, result) end), query)
+end
+
+function M.home_entries(query)
+  return gallery("home", query)
+end
+
+function M.browse_entries(query)
+  return gallery("browse", query)
+end
+
 function M.facet_entries(query)
-  local kind = lastMenuValue("wallpaperBrowse") or ""
-  return ranked(add_all({}, M.query("collections", kind, query), collection), query)
+  return gallery("facet\t" .. (lastMenuValue("wallpaperBrowse") or ""), query)
 end
 
--- A collection's paintings (most typical first), Favourites or Recent, searchable.
 local COLLECTION_PARENTS = { "wallpaperHome", "wallpaperBrowse", "wallpaperFacet", "omarchyBackgroundSelector" }
 
 function M.collection_entries(query)
   local spec = M.fresh(COLLECTION_PARENTS, "c")
-  local shelf = spec ~= "" and M.query("collection", spec, query) or nil
-  return ranked(add_all({}, shelf and shelf.rows, M.painting), query)
+  return spec ~= "" and gallery("shelf\t" .. spec, query) or {}
 end
 
 local PAINTING_PARENTS = { "wallpaperHome", "wallpaperCollection", "omarchyBackgroundSelector" }
 
 function M.fit_entries()
   local source = M.fresh(PAINTING_PARENTS, "p")
-  local fits = source ~= "" and M.query("fits", source) or nil
+  local fits = source ~= "" and query_catalog("fits", source) or nil
   return add_all({}, fits, function(f)
     local command = CLI .. " --set " .. M.sh(f.key) .. " " .. M.sh(source)
     return image(action_row(f.label .. (f.selected and "  ✓" or ""), f.tile, command, f.note, f.key), f.preview)
@@ -199,7 +195,7 @@ end
 
 function M.share_entries()
   local source = M.fresh(PAINTING_PARENTS, "p")
-  local choices = source ~= "" and M.query("share", source) or nil
+  local choices = source ~= "" and query_catalog("share", source) or nil
   return add_all({}, choices, function(choice)
     local command = CLI .. " --share " .. M.sh(source) .. " --share-preset " .. M.sh(choice.key)
     return action_row(choice.label, choice.icon, command, choice.detail, choice.key)

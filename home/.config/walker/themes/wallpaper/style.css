@@ -1,0 +1,23 @@
+/* Wallpaper picker (wallpaper-picker → walker -t wallpaper): omarchy-default
+   look and palette, plus visible metadata rows and a framed 16:9 preview.
+   Relative to the live ~/.config/walker/themes/wallpaper/ path. */
+@import "../../../../.local/share/omarchy/default/walker/themes/omarchy-default/style.css";
+
+.item-text {
+  font-size: 17px;
+}
+
+.item-subtext {
+  font-size: 13px;
+  min-height: 0;
+  margin-top: 4px;
+  opacity: 0.65;
+}
+
+.item-text-box {
+  padding: 10px 0;
+}
+
+.preview {
+  border: 2px solid @border;
+}

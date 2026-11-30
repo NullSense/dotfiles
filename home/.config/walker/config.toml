@@ -36,6 +36,8 @@ additional_theme_location  = "~/.local/share/omarchy/default/walker/themes/"
 "clipboard"          = { input = " Clipboard history…", list = "Empty" }
 "bookmarks"          = { input = " Bookmark…",          list = "" }
 "archlinuxpkgs"      = { input = " Arch package…",      list = "" }
+"menus:omarchyBackgroundSelector" = { input = " Search title, artist or year…  ·  Enter: fit options", list = "No matching wallpapers — run wallpaper-crop" }
+"menus:wallpaperVariants" = { input = " Fit to screen…  ·  Enter: apply  ·  Esc: back", list = "" }
 
 [keybinds]
 quick_activate = []

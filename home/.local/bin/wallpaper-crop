@@ -1,0 +1,475 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12,<3.13"
+# dependencies = [
+#   "torch==2.9.*",
+#   "torchvision==0.24.*",
+#   "numpy",
+#   "scipy",
+#   "pillow",
+#   "boltons",
+#   "einops",
+#   "ftfy",
+#   "regex",
+#   "tqdm",
+#   "rapidocr==3.*",
+#   "onnxruntime",
+#   "deepgaze-pytorch @ git+https://github.com/matthias-k/DeepGaze@c7db17e2d1d7ea6468ffdee2cfaddf141095dcff",
+#   "clip @ git+https://github.com/openai/CLIP@d05afc436d78f1c48dc0dbf8e5980a9d471f35f6",
+# ]
+#
+# [[tool.uv.index]]
+# name = "pytorch-cu128"
+# url = "https://download.pytorch.org/whl/cu128"
+# explicit = true
+#
+# [tool.uv.sources]
+# torch = { index = "pytorch-cu128" }
+# torchvision = { index = "pytorch-cu128" }
+# ///
+"""Build a 16:9 wallpaper library from paintings with content-aware crops.
+
+Each painting gets a few 16:9 variants. The cropped ones place their window
+where a human viewer would look: DeepGaze MSDB's predicted fixation density
+(CLIP + DINOv2 saliency model), with a uniform center bias so the painting's
+content, not screen-center habit, decides. The painter's signature is removed
+from that density first (text detector, only small boxes at the border):
+eyes go to text, wallpapers don't need it.
+
+  score(window) = fixation mass kept
+                  - mass in a thin band along each crop edge inside the painting
+                    (don't slice through a figure)
+                  - tiny pull toward the centered window (tie-breaker)
+
+Variants: smart (largest 16:9 window), closer (85% of it), closest (70%),
+center (largest window, centered), full (whole painting, letterboxed).
+
+Library (OUT defaults to ~/Pictures/wallpapers):
+  OUT/<source-relative path>.jpg         smart crop, fit to --size, never upscaled
+  OUT/.variants/<rel>/<variant>.jpg      other variants, rendered on first --set
+  OUT/.thumbs/<rel>/<variant>.jpg        1280x720 previews for the wallpaper picker
+  OUT/index.tsv                          metadata + crop boxes read by the picker
+A source is reprocessed only when its size/mtime changes. Directories starting
+with "_" or "." (e.g. harpe/_upscaled) are skipped.
+
+  wallpaper-crop                          # update library from default sources
+  wallpaper-crop --set VARIANT SOURCE     # render if needed and make it the wallpaper
+  wallpaper-crop --preview DIR SRC...     # debug overlays: heatmap + variant boxes
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageOps
+
+Image.MAX_IMAGE_PIXELS = None  # local museum scans are legitimately huge
+
+HOME = Path.home()
+DEFAULT_SOURCES = [HOME / "Pictures/harpe", HOME / "Pictures/backgrounds"]
+DEFAULT_OUT = HOME / "Pictures/wallpapers"
+ASPECT = 16 / 9
+ANALYSIS_LONG_EDGE = 1024
+# Visual angle the crop window is analysed at. MSDB rescales the image to fixed
+# pixels-per-degree (up to 30), so cost grows with degrees², not input pixels:
+# the true ~53° of a 32" panel at 70 cm meant a ~1600 px DINOv2 pass (9 GB of
+# attention). ~32° is the size of the eye-tracking stimuli the model was fit on.
+SCREEN_WIDTH_DEG = 32.0
+EDGE_BAND = 0.02         # crop-edge band, as a fraction of the window side
+EDGE_WEIGHT = 1.0        # cost of an edge band relative to losing the same mass
+CENTER_PULL = 0.01       # max score handicap for the most off-center position
+ZOOMS = {"smart": 1.0, "closer": 0.85, "closest": 0.70}
+VARIANTS = [*ZOOMS, "center", "full"]
+THUMB = (1280, 720)
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
+
+Box = tuple[int, int, int, int]
+
+
+@dataclass
+class Entry:
+    path: str            # smart-crop wallpaper, relative to OUT
+    artist: str
+    title: str
+    year: str
+    src_w: int
+    src_h: int
+    variants: str        # JSON {variant: {"box": [x0,y0,x1,y1], "kept": float}}
+    source: str          # absolute source path
+    stamp: str           # "<size>:<mtime_ns>" of the source
+
+    def boxes(self) -> dict:
+        return json.loads(self.variants)
+
+
+# ── saliency ──────────────────────────────────────────────────────────────────
+
+class Saliency:
+    def __init__(self) -> None:
+        import torch
+        import deepgaze_pytorch
+
+        self.torch = torch
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.model = deepgaze_pytorch.DeepGazeMSDB(pretrained=True).to(self.device).eval()
+
+    def density(self, img: Image.Image, window_width_px: float) -> np.ndarray:
+        """Fixation probability per pixel of `img` (sums to 1)."""
+        torch = self.torch
+        arr = np.asarray(img.convert("RGB"), dtype=np.float32)
+        h, w = arr.shape[:2]
+        centerbias = np.full((h, w), -np.log(h * w), dtype=np.float32)  # uniform
+        image_t = torch.from_numpy(arr.transpose(2, 0, 1)).unsqueeze(0).to(self.device)
+        cb_t = torch.from_numpy(centerbias).unsqueeze(0).to(self.device)
+        with torch.inference_mode():
+            log_density = self.model(
+                image_t, cb_t, pixel_per_dva=window_width_px / SCREEN_WIDTH_DEG, dataset=None
+            )
+        p = np.exp(log_density.squeeze().float().cpu().numpy().astype(np.float64))
+        return p / p.sum()
+
+
+class Signatures:
+    """Painter signatures: text that draws the eye but no one wants on a wallpaper.
+
+    A text detector also fires on figure groups, so only small detections hugging
+    the painting's border count (where signatures sit). Boxes are fractions of
+    the image: (x0, y0, x1, y1).
+    """
+    MAX_AREA = 0.02
+    BORDER = 0.12
+    DETECT_LONG_EDGE = 2048
+
+    def __init__(self) -> None:
+        from rapidocr import RapidOCR
+        self.engine = RapidOCR()
+
+    def find(self, img: Image.Image) -> list[tuple[float, float, float, float]]:
+        s = min(1.0, self.DETECT_LONG_EDGE / max(img.size))
+        small = img.resize((round(img.width * s), round(img.height * s))) if s < 1 else img
+        res = self.engine(np.asarray(small)[:, :, ::-1], use_det=True, use_cls=False, use_rec=False)
+        out = []
+        for quad in [] if res.boxes is None else res.boxes:
+            xs, ys = quad[:, 0] / small.width, quad[:, 1] / small.height
+            x0, x1, y0, y1 = xs.min(), xs.max(), ys.min(), ys.max()
+            if (x1 - x0) * (y1 - y0) <= self.MAX_AREA and min(x0, y0, 1 - x1, 1 - y1) <= self.BORDER:
+                out.append((float(x0), float(y0), float(x1), float(y1)))
+        return out
+
+
+def suppress(p: np.ndarray, boxes, halo: float = 0.06) -> np.ndarray:
+    """Zero fixation density around boxes; renormalize.
+
+    DeepGaze spreads a text hotspot well past the glyphs, so the mask is the box
+    plus half its size plus `halo` of the image on every side.
+    """
+    if not boxes:
+        return p
+    h, w = p.shape
+    p = p.copy()
+    for x0, y0, x1, y1 in boxes:
+        px, py = (x1 - x0) / 2 + halo, (y1 - y0) / 2 + halo
+        p[max(0, int((y0 - py) * h)): int(np.ceil((y1 + py) * h)),
+          max(0, int((x0 - px) * w)): int(np.ceil((x1 + px) * w))] = 0
+    return p / p.sum()
+
+
+# ── crop search ───────────────────────────────────────────────────────────────
+
+def is_16_9(w: int, h: int) -> bool:
+    return abs(w / h - ASPECT) / ASPECT < 0.005
+
+
+def max_window(w: int, h: int) -> tuple[int, int]:
+    """Largest 16:9 (w, h) inside a w×h image."""
+    return (w, round(w / ASPECT)) if w / h < ASPECT else (round(h * ASPECT), h)
+
+
+def best_window(p: np.ndarray, ww: int, wh: int) -> tuple[int, int, float, float]:
+    """Best top-left (x, y) for a ww×wh window over density p, its kept mass,
+    and the centered window's kept mass. Exhaustive over all positions."""
+    h, w = p.shape
+    ii = np.zeros((h + 1, w + 1))
+    ii[1:, 1:] = p.cumsum(0).cumsum(1)
+
+    def mass(y0, y1, x0, x1):
+        y0, y1 = np.clip(y0, 0, h), np.clip(y1, 0, h)
+        x0, x1 = np.clip(x0, 0, w), np.clip(x1, 0, w)
+        return ii[y1, x1] - ii[y0, x1] - ii[y1, x0] + ii[y0, x0]
+
+    Y = np.arange(h - wh + 1)[:, None]
+    X = np.arange(w - ww + 1)[None, :]
+    kept = mass(Y, Y + wh, X, X + ww)
+    by, bx = max(1, round(wh * EDGE_BAND)), max(1, round(ww * EDGE_BAND))
+    # A cut inside the painting costs the mass around it; a cut on the
+    # painting's own border slices nothing.
+    edges = (np.where(Y > 0, mass(Y - by, Y + by, X, X + ww), 0)
+             + np.where(Y + wh < h, mass(Y + wh - by, Y + wh + by, X, X + ww), 0)
+             + np.where(X > 0, mass(Y, Y + wh, X - bx, X + bx), 0)
+             + np.where(X + ww < w, mass(Y, Y + wh, X + ww - bx, X + ww + bx), 0)) / 2
+    cy, cx = (h - wh) / 2, (w - ww) / 2
+    pull = CENTER_PULL * np.maximum(np.abs(Y - cy) / max(cy, 1), np.abs(X - cx) / max(cx, 1))
+    score = kept - EDGE_WEIGHT * edges - pull
+    y, x = np.unravel_index(np.argmax(score), score.shape)
+    return int(x), int(y), float(kept[y, x]), float(kept[round(cy), round(cx)])
+
+
+def plan_variants(src: Image.Image, sal: Saliency, sig: Signatures) -> tuple[dict, np.ndarray | None]:
+    """Crop boxes (source pixels) and kept fixation mass for every variant."""
+    sw, sh = src.size
+    mw, mh = max_window(sw, sh)
+    cx, cy = (sw - mw) // 2, (sh - mh) // 2
+    if is_16_9(sw, sh):
+        whole = {"box": [0, 0, sw, sh], "kept": 1.0}
+        return {"smart": whole, "center": whole, "full": whole}, None
+
+    scale = ANALYSIS_LONG_EDGE / max(sw, sh)
+    aw, ah = max(1, round(sw * scale)), max(1, round(sh * scale))
+    small = src.resize((aw, ah), Image.Resampling.LANCZOS)
+    aww, awh = max_window(aw, ah)
+    p = suppress(sal.density(small, aww), sig.find(src))
+
+    out = {}
+    kept_center = None
+    for name, zoom in ZOOMS.items():
+        x, y, kept, kc = best_window(p, max(1, round(aww * zoom)), max(1, round(awh * zoom)))
+        bw = round(mw * zoom); bh = round(bw / ASPECT)
+        bx = min(round(x / scale), sw - bw); by = min(round(y / scale), sh - bh)
+        out[name] = {"box": [bx, by, bx + bw, by + bh], "kept": round(kept, 4)}
+        if zoom == 1.0:
+            kept_center = kc
+    out["center"] = {"box": [cx, cy, cx + mw, cy + mh], "kept": round(kept_center, 4)}
+    out["full"] = {"box": [0, 0, sw, sh], "kept": 1.0}
+    return out, p
+
+
+def render(src: Image.Image, variant: str, box: Box, size: tuple[int, int]) -> Image.Image:
+    tw, th = size
+    if variant != "full":
+        img = src.crop(tuple(box))
+        return img.resize((tw, th), Image.Resampling.LANCZOS) if img.width > tw else img
+    # Whole painting on a 16:9 canvas; bars take the painting's darkened edge colour.
+    cw, ch = (src.width, round(src.width / ASPECT)) if src.width / src.height > ASPECT \
+        else (round(src.height * ASPECT), src.height)
+    fit = min(1.0, tw / cw, th / ch)
+    img = src.resize((round(src.width * fit), round(src.height * fit)), Image.Resampling.LANCZOS) \
+        if fit < 1 else src
+    cw, ch = round(cw * fit), round(ch * fit)
+    a = np.asarray(img, dtype=np.float32)
+    edge = np.concatenate([a[:8].reshape(-1, 3), a[-8:].reshape(-1, 3),
+                           a[:, :8].reshape(-1, 3), a[:, -8:].reshape(-1, 3)])
+    colour = tuple(int(v) for v in np.median(edge, axis=0) * 0.45)
+    canvas = Image.new("RGB", (cw, ch), colour)
+    canvas.paste(img, ((cw - img.width) // 2, (ch - img.height) // 2))
+    return canvas
+
+
+def write_preview(src: Image.Image, plan: dict, p: np.ndarray | None, path: Path) -> None:
+    s = 900 / src.width
+    base = src.resize((900, round(src.height * s)), Image.Resampling.LANCZOS)
+    if p is not None:
+        heat = Image.fromarray(((p / p.max()) ** 0.5 * 140).astype(np.uint8)).resize(base.size)
+        base = Image.composite(Image.new("RGB", base.size, (255, 40, 0)), base, heat)
+    d = ImageDraw.Draw(base)
+    colours = {"center": (80, 160, 255), "closest": (255, 220, 0), "closer": (255, 140, 0), "smart": (0, 255, 90)}
+    for name, colour in colours.items():
+        if name in plan:
+            b = [round(v * s) for v in plan[name]["box"]]
+            d.rectangle((b[0] + 1, b[1] + 1, b[2] - 2, b[3] - 2), outline=colour, width=3)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    base.save(path, quality=88)
+
+
+# ── library ───────────────────────────────────────────────────────────────────
+
+def parse_name(stem: str) -> tuple[str, str]:
+    """'The Return (1837)' → ('The Return', '1837'); 'Mount Corcoran (c. 1876-1877)'
+    → ('Mount Corcoran', 'c. 1876–1877'); 'Course of Empire Desolation 1836' →
+    ('Course of Empire Desolation', '1836')."""
+    stem = stem.replace("_", " ").strip()
+    m = re.search(r"\s*\(([^()]*\b1[0-9]{3}\b[^()]*)\)$", stem)
+    if not m:
+        m = re.search(r"[\s,-]+((?:c\.\s*)?1[0-9]{3}(?:\s*-\s*1?[0-9]{2,3})?)$", stem)
+    if m:
+        return stem[: m.start()].strip(" -,") or stem, m.group(1).replace("-", "–")
+    return stem, ""
+
+
+def describe(root: Path, f: Path) -> tuple[str, str, str]:
+    """(artist, title, year) from the source path: harpe keeps <Artist>/<Title (year)>."""
+    artist = "" if f.parent == root else f.parent.name.replace("_", " ")
+    return (artist, *parse_name(f.stem))
+
+
+def iter_sources(roots: list[Path]):
+    for root in roots:
+        if root.is_file():
+            yield root.parent, root
+            continue
+        for f in sorted(root.rglob("*")):
+            rel = f.relative_to(root)
+            if f.suffix.lower() in IMAGE_EXTS and f.is_file() and not any(
+                part.startswith((".", "_")) for part in rel.parts
+            ):
+                yield root, f
+
+
+def load_index(path: Path) -> dict[str, Entry]:
+    """Plain TSV: one header line, tab-separated fields (values never hold tabs)."""
+    if not path.exists():
+        return {}
+    lines = path.read_text().splitlines()
+    names = [f.name for f in fields(Entry)]
+    if not lines or lines[0].split("\t") != names:
+        return {}  # older schema: rebuild
+    out = {}
+    for line in lines[1:]:
+        r = dict(zip(names, line.split("\t")))
+        out[r["source"]] = Entry(**{**r, "src_w": int(r["src_w"]), "src_h": int(r["src_h"])})
+    return out
+
+
+def save_index(path: Path, entries: dict[str, Entry]) -> None:
+    clean = lambda v: str(v).replace("\t", " ").replace("\n", " ")
+    rows = ["\t".join(f.name for f in fields(Entry))]
+    for e in sorted(entries.values(), key=lambda e: (e.artist == "", e.artist.lower(), re.sub(r"\D", "", e.year), e.title.lower())):
+        rows.append("\t".join(clean(getattr(e, f.name)) for f in fields(Entry)))
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text("\n".join(rows) + "\n")
+    os.replace(tmp, path)
+
+
+def stem_dir(out: Path, kind: str, rel: str) -> Path:
+    return out / kind / Path(rel).with_suffix("")
+
+
+def build(args) -> int:
+    size = tuple(int(v) for v in args.size.lower().split("x"))
+    roots = [p.expanduser().resolve() for p in (args.sources or DEFAULT_SOURCES) if p.exists()]
+    index_path = args.out / "index.tsv"
+    index = {} if args.preview else load_index(index_path)
+    sal = sig = None
+    seen: set[str] = set()
+    changed = 0
+
+    for root, f in iter_sources(roots):
+        st = f.stat()
+        stamp = f"{st.st_size}:{st.st_mtime_ns}"
+        key = str(f)
+        seen.add(key)
+        rel = str(Path(root.name) / f.relative_to(root).with_suffix(".jpg"))
+        old = index.get(key)
+        if not args.preview and not args.force and old and old.stamp == stamp \
+                and (args.out / old.path).exists():
+            meta = describe(root, f)
+            if (old.artist, old.title, old.year) != meta:
+                old.artist, old.title, old.year = meta
+                changed += 1
+            continue
+
+        src = ImageOps.exif_transpose(Image.open(f)).convert("RGB")
+        if sal is None and not is_16_9(*src.size):
+            sal, sig = Saliency(), Signatures()
+        plan, p = plan_variants(src, sal, sig)
+        kept, kc = plan["smart"]["kept"], plan["center"]["kept"]
+        print(f"kept {kept:6.1%} (center {kc:6.1%}, {kept - kc:+.1%})  {rel}", flush=True)
+        if args.preview:
+            write_preview(src, plan, p, args.preview / rel)
+            continue
+
+        for kind in (".thumbs", ".variants"):
+            shutil.rmtree(stem_dir(args.out, kind, rel), ignore_errors=True)
+        smart = render(src, "smart", plan["smart"]["box"], size)
+        out = args.out / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        smart.save(out, quality=95, subsampling=0)
+        tdir = stem_dir(args.out, ".thumbs", rel)
+        tdir.mkdir(parents=True, exist_ok=True)
+        for name, v in plan.items():
+            img = smart if name == "smart" else render(src, name, v["box"], size)
+            img.resize(THUMB, Image.Resampling.LANCZOS).save(tdir / f"{name}.jpg", quality=85)
+
+        artist, title, year = describe(root, f)
+        index[key] = Entry(rel, artist, title, year, src.width, src.height,
+                           json.dumps(plan, separators=(",", ":")), key, stamp)
+        changed += 1
+
+    if args.preview:
+        return 0
+    # Drop entries (and their generated files) whose source left a scanned root.
+    for key in [k for k in index if k not in seen and any(k.startswith(str(r) + "/") for r in roots)]:
+        e = index.pop(key)
+        (args.out / e.path).unlink(missing_ok=True)
+        for kind in (".thumbs", ".variants"):
+            shutil.rmtree(stem_dir(args.out, kind, e.path), ignore_errors=True)
+        changed += 1
+    if changed or not index_path.exists():
+        args.out.mkdir(parents=True, exist_ok=True)
+        save_index(index_path, index)
+    pruned = prune(args.out, index)
+    print(f"{changed} changed, {pruned} stale files pruned, {len(index)} wallpapers in {args.out}")
+    return 0
+
+
+def prune(out: Path, index: dict[str, Entry]) -> int:
+    """OUT is generated: delete .jpg files no index entry accounts for (renamed
+    sources, older layouts), then empty directories."""
+    keep = set()
+    for e in index.values():
+        keep.add(out / e.path)
+        for kind in (".thumbs", ".variants"):
+            keep.update(stem_dir(out, kind, e.path) / f"{v}.jpg" for v in VARIANTS)
+    n = 0
+    for f in out.rglob("*.jpg"):
+        if f not in keep:
+            f.unlink()
+            n += 1
+    for d in sorted((d for d in out.rglob("*") if d.is_dir()), key=lambda d: -len(d.parts)):
+        if not any(d.iterdir()):
+            d.rmdir()
+    return n
+
+
+def set_wallpaper(args) -> int:
+    variant, source = args.set
+    if variant not in VARIANTS:
+        sys.exit(f"unknown variant {variant!r}; one of {', '.join(VARIANTS)}")
+    e = load_index(args.out / "index.tsv").get(str(Path(source).expanduser().resolve()))
+    if e is None:
+        sys.exit(f"not in the library: {source} (run wallpaper-crop first)")
+    plan = e.boxes()
+    variant = variant if variant in plan else "smart"  # 16:9 sources only have smart
+    if variant == "smart":
+        target = args.out / e.path
+    else:
+        target = stem_dir(args.out, ".variants", e.path) / f"{variant}.jpg"
+        if not target.exists():
+            size = tuple(int(v) for v in args.size.lower().split("x"))
+            src = ImageOps.exif_transpose(Image.open(e.source)).convert("RGB")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            render(src, variant, plan[variant]["box"], size).save(target, quality=95, subsampling=0)
+    return subprocess.call(["omarchy-theme-bg-set", str(target)])
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("sources", nargs="*", type=Path, help=f"default: {' '.join(map(str, DEFAULT_SOURCES))}")
+    ap.add_argument("-o", "--out", type=Path, default=DEFAULT_OUT)
+    ap.add_argument("--set", nargs=2, metavar=("VARIANT", "SOURCE"), help="apply a variant as the wallpaper")
+    ap.add_argument("--preview", type=Path, help="only write debug overlays here; library untouched")
+    ap.add_argument("--size", default="3840x2160", help="downscale outputs to fit this (never upscales)")
+    ap.add_argument("--force", action="store_true", help="reprocess unchanged sources")
+    args = ap.parse_args()
+    return set_wallpaper(args) if args.set else build(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

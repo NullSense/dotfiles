@@ -1,0 +1,57 @@
+diff --git a/src/data.rs b/src/data.rs
+index faaaa7b..2169e17 100644
+--- a/src/data.rs
++++ b/src/data.rs
+@@ -23,6 +23,7 @@ use gtk4::{glib, prelude::*};
+ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+ use nucleo_matcher::{Config, Matcher};
+ use protobuf::{Message, MessageField};
++use std::cell::Cell;
+ use std::cmp::Ordering;
+ use std::collections::HashMap;
+ use std::io::{BufReader, Read, Write};
+@@ -76,6 +77,28 @@ pub fn input_changed(text: &str) {
+     });
+ }
+ 
++thread_local! {
++    // AsyncReload re-runs the query, which replaces every item and resets the
++    // selection to the top (e.g. toggling something on an item jumps the cursor
++    // away from it). Remember the selected position and restore it once the
++    // reloaded results have arrived.
++    static RESELECT_AFTER_RELOAD: Cell<Option<u32>> = const { Cell::new(None) };
++}
++
++fn restore_selection_after_reload() {
++    let Some(pos) = RESELECT_AFTER_RELOAD.take() else {
++        return;
++    };
++
++    with_window(|w| {
++        let n_items = w.selection.n_items();
++
++        if n_items > 0 && pos != gtk4::INVALID_LIST_POSITION {
++            w.selection.set_selected(pos.min(n_items - 1));
++        }
++    });
++}
++
+ fn sort_items_fuzzy(query: &str) {
+     with_window(|w| {
+         let list_store = &w.items;
+@@ -374,6 +397,7 @@ fn listen_loop() -> Result<(), Box<dyn std::error::Error>> {
+                 glib::idle_add_once(|| {
+                     check_error();
+                     handle_changed_items();
++                    restore_selection_after_reload();
+                     set_keybind_hint();
+                     crate::ui::window::handle_preview();
+                 });
+@@ -406,6 +430,7 @@ fn listen_loop() -> Result<(), Box<dyn std::error::Error>> {
+                                         .trim(),
+                                 );
+                             } else if let Some(input) = &w.input {
++                                RESELECT_AFTER_RELOAD.set(Some(w.selection.selected()));
+                                 set_input_text(&input.text());
+                             }
+                         });

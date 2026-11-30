@@ -24,5 +24,5 @@ function GetEntries(query)
       end
     end
   end
-  return W.painting_entries(rows, "wallpaperListFit", "wallpaperList", query)
+  return W.painting_entries(rows, "wallpaperListFit", query)
 end

@@ -153,29 +153,6 @@ function M.facet(key)
   end
 end
 
--- Walker can't restore a selection, but these menus have a fixed order and
--- walker wraps the selection, so opening the list rotated to the item last used
--- in it (lastMenuValue: opened, favourited or applied) puts the cursor back
--- where you left it; Up wraps to the items before it.
-function M.rotate(entries, last)
-  if not last or last == "" then
-    return entries, false
-  end
-  for i, e in ipairs(entries) do
-    if e.Value == last then
-      local out = {}
-      for j = i, #entries do
-        table.insert(out, entries[j])
-      end
-      for j = 1, i - 1 do
-        table.insert(out, entries[j])
-      end
-      return out, true
-    end
-  end
-  return entries, false
-end
-
 function M.has(list, value)
   for _, v in ipairs(list or {}) do
     if v == value then
@@ -392,17 +369,14 @@ function M.painting_entry(r, current, favs, fit_menu)
   }
 end
 
-function M.painting_entries(rows, fit_menu, own_menu, query)
+function M.painting_entries(rows, fit_menu, query)
   local current = M.current()
   local _, favs = M.read_list("favorites")
-  local entries, current_entry, pairs_ = {}, nil, {}
+  local entries, pairs_ = {}, {}
   for _, r in ipairs(rows) do
     local e = M.painting_entry(r, current, favs, fit_menu)
     table.insert(entries, e)
     table.insert(pairs_, { entry = e, row = r })
-    if M.is_current(r, current) then
-      current_entry = e
-    end
   end
   if query and query ~= "" then
     local found = M.search(pairs_, query)
@@ -411,12 +385,9 @@ function M.painting_entries(rows, fit_menu, own_menu, query)
     end
     return entries
   end
-  local rotated, ok = M.rotate(entries, own_menu and lastMenuValue(own_menu) or nil)
-  if ok then
-    return rotated
-  end
-  -- Nothing used in this list yet: start at the current wallpaper.
-  return M.rotate(entries, current_entry and current_entry.Value or nil)
+  -- Stable order (index: artist, year, title); the current wallpaper is
+  -- marked, not moved, so rows never jump around between opens.
+  return entries
 end
 
 -- Second step: how to fit the painting with source `source` to 16:9.

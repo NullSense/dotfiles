@@ -1,0 +1,19 @@
+[Unit]
+Description=Update the wallpaper library (crops, previews, tags) from ~/Pictures/wallpapers/originals
+# Single owner of library builds: the watcher, the picker's "Refresh library"
+# and manual runs all start this unit, so two builds never overlap.
+# Builds are incremental; a no-op run takes a couple of seconds.
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/wallpaper-crop
+Nice=10
+# Out of the session's way if a batch is large; same caps as ~/.local/bin/heavy.
+Slice=heavy.slice
+MemoryHigh=20G
+MemoryMax=28G
+# uv (the script's interpreter) comes from proto shims, absent from the manager PATH.
+Environment=PATH=%h/.local/share/proto/shims:%h/.local/bin:/usr/local/bin:/usr/bin
+Environment=PYTHONUNBUFFERED=1 PYTORCH_ALLOC_CONF=expandable_segments:True
+StandardOutput=append:%S/wallpaper/build.log
+StandardError=append:%S/wallpaper/build.log

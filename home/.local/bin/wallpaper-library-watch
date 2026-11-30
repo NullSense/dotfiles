@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Keep the wallpaper library in step with the painting folders.
+#
+# Watches ~/Pictures/wallpapers/originals recursively (inotify). After a
+# burst of changes has been quiet for $QUIET seconds (downloads arrive in
+# bursts, sidecars follow their images), it runs wallpaper-crop.service once.
+# While a game is running it waits for the game to exit first, so the GPU
+# models never compete with it. Events that arrive during a build are queued
+# by inotifywait and trigger the next round. The picker reads index.tsv on
+# every open, so nothing else needs reloading.
+#
+# Unit: ~/.config/systemd/user/wallpaper-library-watch.service
+set -u
+
+QUIET=${WALLPAPER_WATCH_QUIET:-90}
+SOURCES=("$HOME/Pictures/wallpapers/originals")  # wallpaper-crop's only source
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/wallpaper/build.log"
+mkdir -p "$(dirname "$LOG")"
+
+existing=()
+for d in "${SOURCES[@]}"; do [ -d "$d" ] && existing+=("$d"); done
+[ ${#existing[@]} -gt 0 ] || { echo "no source folders to watch" >&2; exit 1; }
+
+game_pid() {
+  hyprctl clients -j 2>/dev/null |
+    jq -r '[.[] | select(.class | test("^(steam_app_|gamescope)"))][0].pid // empty'
+}
+
+# Ignore dot/underscore paths (hidden files, _upscaled) and in-flight downloads.
+exclude='/[._][^/]*$|/_[^/]*/|\.(part|tmp|crdownload|ytdl|aria2)$'
+
+inotifywait -m -r -q -e close_write,moved_to,moved_from,delete \
+  --exclude "$exclude" --format '%w%f' "${existing[@]}" |
+while IFS= read -r path; do
+  echo "change: $path"
+  # Debounce: keep draining events until the folder has been quiet for $QUIET s.
+  while IFS= read -r -t "$QUIET" more; do echo "change: $more"; done
+
+  while pid=$(game_pid) && [ -n "$pid" ]; do
+    echo "game running (pid $pid); waiting for it to exit before building"
+    tail --pid="$pid" -f /dev/null
+  done
+
+  echo "building library"
+  if systemctl --user start wallpaper-crop.service; then
+    summary=$(grep -E '^[0-9]+ changed' "$LOG" | tail -1)
+    echo "$summary"
+    added=${summary%% changed*}
+    if [ -n "$added" ] && [ "$added" != 0 ]; then
+      notify-send -a Wallpapers -i preferences-desktop-wallpaper "Wallpaper library updated" \
+        "${summary} — SUPER+CTRL+SPACE to browse"
+    fi
+  else
+    notify-send -a Wallpapers -u critical "Wallpaper library build failed" "see $LOG"
+  fi
+done

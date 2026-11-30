@@ -79,7 +79,7 @@ function GetEntries()
     add({ Text = "󰍉  Describe it…", Subtext = "semantic search over the art collection (Sift)",
           SubMenu = "siftWallpapers", Value = "sift" })
   end
-  add({ Text = "󰑓  Refresh library", Subtext = "crop + tag new paintings in ~/Pictures/harpe (uses the GPU ~1–2 min)",
-        Actions = { activate = "setsid sh -c 'wallpaper-crop >/dev/null 2>&1 && notify-send -i preferences-desktop-wallpaper Wallpapers \"Library updated\" || notify-send -u critical Wallpapers \"wallpaper-crop failed\"' >/dev/null 2>&1 &" } })
+  add({ Text = "󰑓  Refresh library", Subtext = "runs automatically when paintings are added; this forces a build now",
+        Actions = { activate = "systemctl --user start --no-block wallpaper-crop.service" } })
   return entries
 end

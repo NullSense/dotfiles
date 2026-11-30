@@ -45,10 +45,11 @@ Variants: smart (largest 16:9 window), closer (85% of it), closest (70%),
 center (largest window, centered), full (whole painting, letterboxed).
 
 Library (OUT defaults to ~/Pictures/wallpapers):
-  OUT/<source-relative path>.jpg         smart crop, fit to --size, never upscaled
-  OUT/.variants/<rel>/<variant>.jpg      other variants, rendered on first --set
-  OUT/.thumbs/<rel>/<variant>.jpg        1280x720 previews for the wallpaper picker
-  OUT/index.tsv                          metadata + crop boxes read by the picker
+  OUT/originals/<Artist>/<Title (year)>.<ext> [+ .json]   the source of truth (harpe saves here)
+  OUT/crops/<Artist>/<Title (year)>.jpg   smart crop, fit to --size, never upscaled
+  OUT/.variants/crops/…/<variant>.jpg     other variants, rendered on first --set
+  OUT/.thumbs/crops/…/<variant>.jpg       2560x1440 previews for the wallpaper picker
+  OUT/index.tsv                           metadata + crop boxes read by the picker
 A source is reprocessed only when its size/mtime changes. Directories starting
 with "_" or "." (e.g. harpe/_upscaled) are skipped.
 
@@ -78,8 +79,12 @@ from PIL import Image, ImageDraw, ImageOps
 Image.MAX_IMAGE_PIXELS = None  # local museum scans are legitimately huge
 
 HOME = Path.home()
-DEFAULT_SOURCES = [HOME / "Pictures/harpe", HOME / "Pictures/backgrounds"]
+# One canonical root. originals/ is the only place paintings are added (harpe
+# saves there via HARPE_ART_DIR); everything else under the root is generated
+# from it and can be rebuilt.
 DEFAULT_OUT = HOME / "Pictures/wallpapers"
+DEFAULT_SOURCES = [DEFAULT_OUT / "originals"]
+GENERATED = ("crops", ".thumbs", ".variants")
 ASPECT = 16 / 9
 ANALYSIS_LONG_EDGE = 1024
 # Visual angle the crop window is analysed at. MSDB rescales the image to fixed
@@ -92,7 +97,10 @@ EDGE_WEIGHT = 1.0        # cost of an edge band relative to losing the same mass
 CENTER_PULL = 0.01       # max score handicap for the most off-center position
 ZOOMS = {"smart": 1.0, "closer": 0.85, "closest": 0.70}
 VARIANTS = [*ZOOMS, "center", "full"]
-THUMB = (1280, 720)
+# Picker previews. The preview pane is 1280x720 pt = 2560x1440 px on the 2x 4K panel,
+# so previews are 1440p; the smart crop's preview is the wallpaper file itself.
+THUMB = (2560, 1440)
+THUMB_QUALITY = 90
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
 
 Box = tuple[int, int, int, int]
@@ -545,6 +553,7 @@ def describe(root: Path, f: Path) -> tuple[str, str, str, str]:
             d = {}
         title = d.get("title") or title
         year = str(d.get("year") or "") or year
+        artist = artist or (d.get("artist") or "")  # loose file in originals/: trust the record
         meta = {
             "museum": d.get("museum") or "",
             "url": d.get("objectUrl") or "",
@@ -601,6 +610,36 @@ def stem_dir(out: Path, kind: str, rel: str) -> Path:
     return out / kind / Path(rel).with_suffix("")
 
 
+def write_thumbs(src: Image.Image, plan: dict, out: Path, rel: str, size: tuple[int, int]) -> None:
+    """Picker previews for every variant except smart (its preview is the wallpaper)."""
+    tdir = stem_dir(out, ".thumbs", rel)
+    tdir.mkdir(parents=True, exist_ok=True)
+    for name, v in plan.items():
+        if name == "smart":
+            continue
+        img = render(src, name, v["box"], size)
+        img.resize(THUMB, Image.Resampling.LANCZOS).save(tdir / f"{name}.jpg", quality=THUMB_QUALITY)
+
+
+def refresh_thumbs(out: Path, index: dict[str, "Entry"], size: tuple[int, int]) -> int:
+    """Re-render all previews from the stored crop boxes when THUMB changes (no models)."""
+    marker = out / ".thumbs" / ".size"
+    want = f"{THUMB[0]}x{THUMB[1]}q{THUMB_QUALITY}"
+    if marker.exists() and marker.read_text().strip() == want:
+        return 0
+    for i, e in enumerate(index.values(), 1):
+        try:
+            src = ImageOps.exif_transpose(Image.open(e.source)).convert("RGB")
+        except OSError as exc:  # source vanished mid-build; the next build drops it
+            print(f"preview {i}/{len(index)}  skipped {e.title}: {exc}", flush=True)
+            continue
+        write_thumbs(src, e.boxes(), out, e.path, size)
+        print(f"preview {i}/{len(index)}  {e.title}", flush=True)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(want + "\n")
+    return len(index)
+
+
 def build(args) -> int:
     size = tuple(int(v) for v in args.size.lower().split("x"))
     roots = [p.expanduser().resolve() for p in (args.sources or DEFAULT_SOURCES) if p.exists()]
@@ -615,7 +654,9 @@ def build(args) -> int:
         stamp = f"{st.st_size}:{st.st_mtime_ns}"
         key = str(f)
         seen.add(key)
-        rel = str(Path(root.name) / f.relative_to(root).with_suffix(".jpg"))
+        inner = f.relative_to(root).with_suffix(".jpg")
+        canonical = root == (args.out / "originals").resolve()
+        rel = str(Path("crops") / (inner if canonical else Path(root.name) / inner))
         old = index.get(key)
         if not args.preview and not args.force and old and old.stamp == stamp \
                 and (args.out / old.path).exists():
@@ -641,11 +682,7 @@ def build(args) -> int:
         out = args.out / rel
         out.parent.mkdir(parents=True, exist_ok=True)
         smart.save(out, quality=95, subsampling=0)
-        tdir = stem_dir(args.out, ".thumbs", rel)
-        tdir.mkdir(parents=True, exist_ok=True)
-        for name, v in plan.items():
-            img = smart if name == "smart" else render(src, name, v["box"], size)
-            img.resize(THUMB, Image.Resampling.LANCZOS).save(tdir / f"{name}.jpg", quality=85)
+        write_thumbs(src, plan, args.out, rel, size)
 
         artist, title, year, meta = describe(root, f)
         index[key] = Entry(rel, artist, title, year, src.width, src.height,
@@ -667,6 +704,7 @@ def build(args) -> int:
     if changed or not index_path.exists():
         args.out.mkdir(parents=True, exist_ok=True)
         save_index(index_path, index)
+    refresh_thumbs(args.out, index, size)  # after dropping entries whose source is gone
     pruned = prune(args.out, index)
     print(f"{changed} changed, {pruned} stale files pruned, {len(index)} wallpapers in {args.out}")
     return 0
@@ -709,16 +747,20 @@ def prune(out: Path, index: dict[str, Entry]) -> int:
     keep = set()
     for e in index.values():
         keep.add(out / e.path)
-        for kind in (".thumbs", ".variants"):
-            keep.update(stem_dir(out, kind, e.path) / f"{v}.jpg" for v in VARIANTS)
+        keep.update(stem_dir(out, ".thumbs", e.path) / f"{v}.jpg" for v in VARIANTS if v != "smart")
+        keep.update(stem_dir(out, ".variants", e.path) / f"{v}.jpg" for v in VARIANTS)
     n = 0
-    for f in out.rglob("*.jpg"):
-        if f not in keep:
-            f.unlink()
-            n += 1
-    for d in sorted((d for d in out.rglob("*") if d.is_dir()), key=lambda d: -len(d.parts)):
-        if not any(d.iterdir()):
-            d.rmdir()
+    # Only generated trees: originals/ (and anything else under OUT) is never touched.
+    for top in (out / g for g in GENERATED):
+        if not top.is_dir():
+            continue
+        for f in top.rglob("*.jpg"):
+            if f not in keep:
+                f.unlink()
+                n += 1
+        for d in sorted((d for d in top.rglob("*") if d.is_dir()), key=lambda d: -len(d.parts)):
+            if not any(d.iterdir()):
+                d.rmdir()
     return n
 
 

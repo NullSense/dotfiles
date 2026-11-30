@@ -100,8 +100,13 @@ function M.is_current(row, current)
     or current:sub(1, #M.lib + 11 + #row.stem) == M.lib .. "/.variants/" .. row.stem
 end
 
+-- Preview image for a variant. The smart crop's preview is the wallpaper file
+-- itself (full resolution); other variants have 2560x1440 previews.
 function M.thumb(row, variant)
-  return M.lib .. "/.thumbs/" .. row.stem .. "/" .. (variant or "smart") .. ".jpg"
+  if variant == nil or variant == "smart" then
+    return M.lib .. "/" .. row.path
+  end
+  return M.lib .. "/.thumbs/" .. row.stem .. "/" .. variant .. ".jpg"
 end
 
 -- Era bucket from the year text ("c. 1876–1877" → "1850–1899").

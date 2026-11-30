@@ -28,4 +28,9 @@ esac
 # The deep museum indexes (Met, NGA, AIC, …) only activate with the HF dump dataset set.
 : "${HARPE_DUMP_DATASET:=NullSense/harpe-art}"
 export HARPE_DUMP_DATASET
+# Art saves go straight into the wallpaper library's originals (filed as
+# <Artist>/<Title (year)>, with a .json museum record); wallpaper-library-watch
+# then crops and tags them. General image grabs still land in ~/Pictures/harpe.
+: "${HARPE_ART_DIR:=$HOME/Pictures/wallpapers/originals}"
+export HARPE_ART_DIR
 exec node "$HOME/Programming/harpe-site/packages/cli/dist/cli.js" "$@"

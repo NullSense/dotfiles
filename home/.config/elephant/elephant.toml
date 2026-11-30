@@ -1,0 +1,11 @@
+# Elephant main config.
+#
+# ignored_providers: skip loading these provider .so's entirely at daemon
+# start. dnfpackages/aptpackages are Fedora/Debian package-manager providers
+# that are dead weight on Arch (archlinuxpkgs already covers pacman/AUR) and
+# dnfpackages spawns a `dnf` exec that doesn't exist on this system, which
+# elephant never wait()s on — leaving a defunct zombie child under elephant's
+# PID at every startup. Disabling both removes the zombies and the unused
+# provider surface without touching anything the launcher or wallpaper
+# picker actually use.
+ignored_providers = ["dnfpackages", "aptpackages"]

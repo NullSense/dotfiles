@@ -31,13 +31,13 @@ list) always went back to the same one; it is now only the fallback when there
 is no history. Opening a submenu always pushes (a menu may be visited again
 deeper down).
 
-## 0004: activations wait for running queries
+## 0004: serialize queries and menu actions
 
-Elephant hashes an item's text/value/subtext into its identifier and crashes
-(nil menu in menus.Activate) on one it no longer has. While a query is in
-flight an activation is held and replayed on the fresh item at the same
-position when the results are in (Enter right after typing, or after an
-AsyncReload, used to crash elephant).
+Elephant cancels overlapping queries without a completion frame. Walker sends
+one query at a time and keeps only the newest pending search. Menu actions wait
+for fresh results, and the next query waits for the activation to finish so it
+cannot replace Elephant's actionable rows in the meantime. Enter resolves
+against the completed search and explicit row actions require a matching row.
 
 ## 0005: display prepared image previews at native resolution
 

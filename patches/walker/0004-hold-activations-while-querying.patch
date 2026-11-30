@@ -1,80 +1,434 @@
 diff --git a/src/data.rs b/src/data.rs
-index d58fa1f..a6f4875 100644
+index d58fa1f..07a37b7 100644
 --- a/src/data.rs
 +++ b/src/data.rs
-@@ -95,6 +95,35 @@ thread_local! {
+@@ -23,7 +23,7 @@ use gtk4::{glib, prelude::*};
+ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+ use nucleo_matcher::{Config, Matcher};
+ use protobuf::{Message, MessageField};
+-use std::cell::Cell;
++use std::cell::{Cell, RefCell};
+ use std::cmp::Ordering;
+ use std::collections::HashMap;
+ use std::io::{BufReader, Read, Write};
+@@ -95,6 +95,92 @@ thread_local! {
      static PARENT_PENDING: Cell<bool> = const { Cell::new(false) };
  }
  
++// Elephant cancels a previous query without sending QueryDone. It also resolves
++// menu actions against the most recent entries. Wait for the current response before
++// sending another query, and coalesce typeahead to the newest request.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Awaiting {
++    Query,
++    MenuActivation,
++}
++
++#[derive(Default)]
++struct RequestQueue {
++    awaiting: Option<Awaiting>,
++    pending_query: Option<Vec<u8>>,
++}
++
++impl RequestQueue {
++    fn enqueue(&mut self, request: Vec<u8>) -> Option<Vec<u8>> {
++        if self.awaiting.is_some() {
++            self.pending_query = Some(request);
++            return None;
++        }
++        self.awaiting = Some(Awaiting::Query);
++        Some(request)
++    }
++
++    fn finish(&mut self, response: Awaiting) -> Option<Vec<u8>> {
++        if self.awaiting != Some(response) {
++            return None;
++        }
++        self.awaiting = None;
++        self.pending_query.take().and_then(|next| self.enqueue(next))
++    }
++}
++
 +thread_local! {
-+    // Queries sent to elephant whose results have not all arrived. Elephant
-+    // identifies an item by a hash of its text, value and subtext and crashes on
-+    // an identifier it no longer has (a nil menu in menus.Activate), so an item
-+    // activated while its menu is being re-queried (Enter right after typing,
-+    // or after an AsyncReload) is held and replayed on the fresh item at the same
-+    // position once the results are in.
-+    static QUERIES_IN_FLIGHT: Cell<u32> = const { Cell::new(0) };
-+    static HELD_ACTIVATION: std::cell::RefCell<Option<(u32, String, Action)>> =
-+        const { std::cell::RefCell::new(None) };
++    static REQUEST_QUEUE: RefCell<RequestQueue> = RefCell::new(RequestQueue::default());
++    static HELD_ACTIVATION: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
++}
++
++pub fn hold_menu_action(provider: &str, action: impl FnOnce() + 'static) -> bool {
++    if !provider.starts_with("menus:")
++        || REQUEST_QUEUE.with(|queue| queue.borrow().awaiting.is_none())
++    {
++        return false;
++    }
++    HELD_ACTIVATION.with(|held| *held.borrow_mut() = Some(Box::new(action)));
++    true
 +}
 +
 +fn replay_held_activation() {
-+    let Some((pos, query, action)) = HELD_ACTIVATION.with(|h| h.borrow_mut().take()) else {
-+        return;
-+    };
-+    let response = with_window(|w| {
-+        w.selection
-+            .item(pos)
-+            .and_downcast::<QueryResponseObject>()
-+            .map(|o| o.response())
-+    });
-+    if let Some(r) = response
-+        && let Some(provider) = r.item.as_ref().map(|i| i.provider.clone())
-+    {
-+        activate(Some(r), &provider, &query, &action);
++    let action = HELD_ACTIVATION.with(|held| held.borrow_mut().take());
++    if let Some(action) = action {
++        action();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{Awaiting, RequestQueue};
++
++    #[test]
++    fn sends_only_the_latest_queued_query_after_completion() {
++        let mut queue = RequestQueue::default();
++        assert_eq!(queue.enqueue(vec![1]), Some(vec![1]));
++        assert_eq!(queue.enqueue(vec![2]), None);
++        assert_eq!(queue.enqueue(vec![3]), None);
++        assert_eq!(queue.finish(Awaiting::Query), Some(vec![3]));
++        assert!(queue.awaiting == Some(Awaiting::Query));
++        assert_eq!(queue.finish(Awaiting::Query), None);
++        assert!(queue.awaiting.is_none());
++        assert_eq!(queue.enqueue(vec![4]), Some(vec![4]));
++    }
++
++    #[test]
++    fn waits_for_menu_activation_before_replacing_menu_entries() {
++        let mut queue = RequestQueue {
++            awaiting: Some(Awaiting::MenuActivation),
++            ..RequestQueue::default()
++        };
++        assert_eq!(queue.enqueue(vec![1]), None);
++        assert_eq!(queue.finish(Awaiting::Query), None);
++        assert!(queue.awaiting == Some(Awaiting::MenuActivation));
++        assert_eq!(queue.finish(Awaiting::MenuActivation), Some(vec![1]));
 +    }
 +}
 +
  /// Back along the navigation history; false when there is none.
  fn go_back() -> bool {
      let Some((menu, pos)) = NAV_STACK.with(|s| s.borrow_mut().pop()) else {
-@@ -440,6 +469,10 @@ fn listen_loop() -> Result<(), Box<dyn std::error::Error>> {
+@@ -110,6 +196,7 @@ fn go_back() -> bool {
+ /// Forget the navigation history (the window closed).
+ pub fn clear_nav_stack() {
+     NAV_STACK.with(|s| s.borrow_mut().clear());
++    HELD_ACTIVATION.with(|h| h.borrow_mut().take());
+ }
+ 
+ /// Elephant switched the provider from `from` to `to`: opening a submenu pushes
+@@ -439,9 +526,15 @@ fn listen_loop() -> Result<(), Box<dyn std::error::Error>> {
+                 glib::idle_add_once(|| {
                      check_error();
                      handle_changed_items();
-                     restore_selection_after_reload();
-+                    QUERIES_IN_FLIGHT.set(QUERIES_IN_FLIGHT.get().saturating_sub(1));
-+                    if QUERIES_IN_FLIGHT.get() == 0 {
+-                    restore_selection_after_reload();
+-                    set_keybind_hint();
+-                    crate::ui::window::handle_preview();
++                    let next = REQUEST_QUEUE.with(|queue| queue.borrow_mut().finish(Awaiting::Query));
++                    if let Some(request) = next {
++                        send_query(&request);
++                    } else {
++                        restore_selection_after_reload();
++                        set_keybind_hint();
++                        crate::ui::window::handle_preview();
 +                        replay_held_activation();
 +                    }
-                     set_keybind_hint();
-                     crate::ui::window::handle_preview();
                  });
-@@ -664,7 +697,7 @@ fn query(text: &str) {
-                 eprintln!("send query socket error: {e}");
-                 handle_disconnect();
              }
+             254 => {
+@@ -461,36 +554,47 @@ fn listen_loop() -> Result<(), Box<dyn std::error::Error>> {
+                 set_global_provider_state(resp);
+             }
+             2 => {
+-                glib::idle_add_once(move || match get_async_after() {
+-                    Some(AfterAction::AsyncReload) => {
+-                        with_window(|w| {
+-                            if is_actions_menu() {
+-                                reset_actions_menu();
++                glib::idle_add_once(move || {
++                    match get_async_after() {
++                        Some(AfterAction::AsyncReload) => {
++                            with_window(|w| {
++                                if is_actions_menu() {
++                                    reset_actions_menu();
+ 
+-                                set_input_text(
+-                                    format!("{}{}", get_current_prefix(), get_action_menu_query(),)
+-                                        .trim(),
+-                                );
+-                            } else if let Some(input) = &w.input {
+-                                RESELECT_AFTER_RELOAD.set(Some(w.selection.selected()));
+-                                set_input_text(&input.text());
+-                            }
+-                        });
++                                    set_input_text(
++                                        format!("{}{}", get_current_prefix(), get_action_menu_query(),)
++                                            .trim(),
++                                    );
++                                } else if let Some(input) = &w.input {
++                                    RESELECT_AFTER_RELOAD.set(Some(w.selection.selected()));
++                                    set_input_text(&input.text());
++                                }
++                            });
+ 
+-                        set_async_after(None);
+-                    }
+-                    Some(AfterAction::AsyncClearReload) => {
+-                        reset_actions_menu();
+-
+-                        if !get_current_prefix().is_empty() {
+-                            set_input_text(&get_current_prefix());
+-                        } else {
+-                            set_input_text("");
++                            set_async_after(None);
+                         }
++                        Some(AfterAction::AsyncClearReload) => {
++                            reset_actions_menu();
+ 
+-                        set_async_after(None);
++                            if !get_current_prefix().is_empty() {
++                                set_input_text(&get_current_prefix());
++                            } else {
++                                set_input_text("");
++                            }
++
++                            set_async_after(None);
++                        }
++                        _ => (),
++                    }
++
++                    let next = REQUEST_QUEUE.with(|queue| {
++                        queue.borrow_mut().finish(Awaiting::MenuActivation)
++                    });
++                    if let Some(request) = next {
++                        send_query(&request);
++                    } else if REQUEST_QUEUE.with(|queue| queue.borrow().awaiting.is_none()) {
++                        replay_held_activation();
+                     }
+-                    _ => (),
+                 });
+             }
+             _ => {
+@@ -658,14 +762,19 @@ fn query(text: &str) {
+     buffer.extend_from_slice(&length.to_be_bytes());
+     req.write_to_vec(&mut buffer).unwrap();
+ 
+-    if let Some(conn) = CONN.lock().unwrap().as_mut() {
+-        match conn.write_all(&buffer) {
+-            Err(e) => {
+-                eprintln!("send query socket error: {e}");
+-                handle_disconnect();
+-            }
 -            _ => (),
-+            _ => QUERIES_IN_FLIGHT.set(QUERIES_IN_FLIGHT.get() + 1),
-         }
+-        }
++    HELD_ACTIVATION.with(|h| h.borrow_mut().take());
++    let request = REQUEST_QUEUE.with(|queue| queue.borrow_mut().enqueue(buffer));
++    if let Some(request) = request {
++        send_query(&request);
++    }
++}
++
++fn send_query(request: &[u8]) {
++    if let Some(conn) = CONN.lock().unwrap().as_mut()
++        && let Err(e) = conn.write_all(request)
++    {
++        eprintln!("send query socket error: {e}");
++        handle_disconnect();
      }
  }
-@@ -719,6 +752,8 @@ fn handle_emergency() {
+ 
+@@ -719,6 +828,10 @@ fn handle_emergency() {
  
  fn handle_disconnect() {
      set_is_connected(false);
-+    QUERIES_IN_FLIGHT.set(0);
-+    HELD_ACTIVATION.with(|h| h.borrow_mut().take());
++    glib::idle_add_once(|| {
++        REQUEST_QUEUE.with(|queue| *queue.borrow_mut() = RequestQueue::default());
++        HELD_ACTIVATION.with(|held| held.borrow_mut().take());
++    });
  
      thread::spawn(|| {
          while let Err(err) = init_socket() {
-@@ -778,6 +813,10 @@ pub fn activate(item_option: Option<QueryResponse>, provider: &str, query: &str,
-             return;
+@@ -772,12 +885,46 @@ pub fn get_provider_state(provider: String) {
+     }
+ }
+ 
+-pub fn activate(item_option: Option<QueryResponse>, provider: &str, query: &str, action: &Action) {
++// False when the action is waiting for fresh results. Its follow-up runs on replay.
++pub fn activate(
++    item_option: Option<QueryResponse>,
++    provider: &str,
++    query: &str,
++    action: &Action,
++) -> bool {
+     if action.action == "menus:parent" {
+         if go_back() {
+-            return;
++            return true;
          }
          PARENT_PENDING.set(true);
-+    } else if item_option.is_some() && QUERIES_IN_FLIGHT.get() > 0 {
-+        let pos = with_window(|w| w.selection.selected());
-+        HELD_ACTIVATION.with(|h| *h.borrow_mut() = Some((pos, query.to_string(), action.clone())));
-+        return;
++    } else if let Some(item) = item_option.as_ref().and_then(|r| r.item.as_ref())
++        && provider.starts_with("menus:")
++        && REQUEST_QUEUE.with(|queue| queue.borrow().awaiting.is_some())
++    {
++        let original = item.clone();
++        let query = query.to_string();
++        let action = action.clone();
++        hold_menu_action(provider, move || {
++            with_window(|w| {
++                let response = w.selection.iter::<QueryResponseObject>().flatten().find_map(|row| {
++                    let response = row.response();
++                    let item = response.item.as_ref()?;
++                    (item.provider == original.provider
++                        && item.text == original.text
++                        && item.subtext == original.subtext
++                        && item.preview == original.preview
++                        && item.actions.contains(&action.action))
++                    .then_some(response)
++                });
++                if let Some(response) = response
++                    && activate(Some(response), &original.provider, &query, &action)
++                {
++                    let after = action.after.as_ref().unwrap_or(&AfterAction::Close);
++                    crate::ui::window::handle_after(after, &w.app, query);
++                }
++            });
++        });
++        return false;
      }
  
      let cfg = get_config();
+@@ -811,12 +958,12 @@ pub fn activate(item_option: Option<QueryResponse>, provider: &str, query: &str,
+                     println!("{}", res);
+                 }
+ 
+-                return;
++                return true;
+             }
+             "providerlist" => {
+                 set_provider(item.item.identifier.to_string());
+                 set_current_prefix(String::new());
+-                return;
++                return true;
+             }
+             _ => {
+                 req.query = query.to_string();
+@@ -869,9 +1016,15 @@ pub fn activate(item_option: Option<QueryResponse>, provider: &str, query: &str,
+                 eprintln!("send activate socket error: {e}");
+                 handle_disconnect();
+             }
+-            _ => (),
++            Ok(()) if provider.starts_with("menus:") => {
++                REQUEST_QUEUE.with(|queue| {
++                    queue.borrow_mut().awaiting = Some(Awaiting::MenuActivation);
++                });
++            }
++            Ok(()) => (),
+         }
+     }
++    true
+ }
+ 
+ fn subscribe_menu() -> Result<(), Box<dyn std::error::Error>> {
+diff --git a/src/ui/window.rs b/src/ui/window.rs
+index c98d9f6..1432866 100644
+--- a/src/ui/window.rs
++++ b/src/ui/window.rs
+@@ -1,7 +1,7 @@
+ use crate::{
+     GLOBAL_DMENU_SENDER, QueryResponseObject,
+     config::get_config,
+-    data::{activate, input_changed, set_state},
++    data::{activate, hold_menu_action, input_changed, set_state},
+     keybinds::{
+         ACTION_CLOSE, ACTION_QUICK_ACTIVATE, ACTION_RESUME_LAST_QUERY, ACTION_SELECT_DOWN,
+         ACTION_SELECT_LEFT, ACTION_SELECT_NEXT, ACTION_SELECT_PAGE_DOWN, ACTION_SELECT_PAGE_UP,
+@@ -467,10 +467,10 @@ fn activate_default(app: &Application) {
+                 actions.iter().find(|a| a.default.unwrap_or(false)).unwrap()
+             };
+ 
+-            activate(get_selected_query_response(), &provider, &query, action);
+-
+-            let after = action.after.as_ref().unwrap_or(&AfterAction::Close).clone();
+-            handle_after(&after, app, query.to_string());
++            if activate(get_selected_query_response(), &provider, &query, action) {
++                let after = action.after.as_ref().unwrap_or(&AfterAction::Close);
++                handle_after(after, app, query.to_string());
++            }
+         }
+     });
+ }
+@@ -548,6 +548,18 @@ fn handle_provider(query: &str, k: gdk::Key, m: gdk::ModifierType) -> Option<Aft
+         get_prefix_provider()
+     };
+ 
++    if k == gdk::Key::Return && m.is_empty() && !is_actions_menu() && provider.starts_with("menus:") {
++        let app = with_window(|w| w.app.clone());
++        let search = query.to_string();
++        if hold_menu_action(&provider, move || {
++            if let Some(after) = handle_provider(&search, k, m) {
++                handle_after(&after, &app, search);
++            }
++        }) {
++            return Some(AfterAction::Nothing);
++        }
++    }
++
+     let mut after = None;
+ 
+     if !provider.is_empty()
+@@ -600,8 +612,10 @@ fn handle_provider(query: &str, k: gdk::Key, m: gdk::ModifierType) -> Option<Aft
+                 );
+             }
+ 
+-            activate(response, provider.as_str(), &query, &a);
+-            return after;
++            if activate(response, provider.as_str(), query, &a) {
++                return after;
++            }
++            return Some(AfterAction::Nothing);
+         }
+     }
+ 
+@@ -634,14 +648,15 @@ fn handle_actions_menu(selected: &Item) -> Option<AfterAction> {
+             Some(AfterAction::Close)
+         };
+ 
+-        activate(
++        if activate(
+             Some(get_action_menu_item()),
+             &item.provider,
+             &get_action_menu_query(),
+             &action,
+-        );
+-
+-        return after;
++        ) {
++            return after;
++        }
++        return Some(AfterAction::Nothing);
+     }
+ 
+     None
+@@ -775,7 +790,7 @@ pub fn reset_actions_menu() {
+     }
+ }
+ 
+-fn handle_after(a: &AfterAction, app: &Application, query: String) {
++pub(crate) fn handle_after(a: &AfterAction, app: &Application, query: String) {
+     match a {
+         AfterAction::Close => {
+             quit(app, false);
+@@ -1465,14 +1480,10 @@ pub fn generate_hints(p: &std::boxed::Box<dyn Provider>, actions: &[String], k:
+                         if let Some(item) = get_selected_item() {
+                             let provider = item.provider.clone();
+ 
+-                            activate(get_selected_query_response(), &provider, &query, &h_clone);
+-
+-                            let after = h_clone
+-                                .after
+-                                .as_ref()
+-                                .unwrap_or(&AfterAction::Close)
+-                                .clone();
+-                            handle_after(&after, &w.app, query.to_string());
++                            if activate(get_selected_query_response(), &provider, &query, &h_clone) {
++                                let after = h_clone.after.as_ref().unwrap_or(&AfterAction::Close);
++                                handle_after(after, &w.app, query.to_string());
++                            }
+                         }
+                     });
+                 });

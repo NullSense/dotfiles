@@ -1,5 +1,5 @@
--- A painting's fits (Ctrl+O on any painting row): smart / closer / closest /
--- centered / full, each with its preview; Enter applies one and the picker stays.
+-- A painting's full and smart fits (Ctrl+O), each with its preview.
+-- Enter applies a fit and the picker stays.
 -- See ../wallpaper/lib.lua.
 Name = "wallpaperFits"
 NamePretty = "Fit to screen"

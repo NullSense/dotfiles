@@ -1,0 +1,48 @@
+#!/bin/sh
+# Keep desktop, lock screen and SDDM login screen on the same wallpaper.
+#
+# omarchy's ~/.config/omarchy/current/background is a symlink into the image
+# library. When the library is reorganized the link dangles and swaybg/hyprlock
+# render black. This keeps a materialized last-good copy and makes every
+# consumer resilient to that:
+#   - link resolves → copy the image to the state copy and the SDDM theme
+#   - link dangles  → re-point it at the last-good copy (and restart swaybg if a
+#                     session is running), so nothing ever shows black
+#
+# Callers: sddm-background-sync.path (wallpaper changed) and
+# sddm-background-sync.service at graphical-session-pre (every login).
+# hyprlock reads the state copy directly.
+set -eu
+
+link="$HOME/.config/omarchy/current/background"
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/wallpaper"
+copy="$state_dir/current"
+# The greeter runs as the sddm user and cannot read ~/Pictures. This file is
+# owned by us (arch-install/configure-sddm-wayland.sh), so no root is needed.
+# Qt and hyprlock (libmagic) detect the format by content, not suffix.
+sddm="/usr/local/share/sddm/themes/nullsense-gruvbox/Backgrounds/nullsense-lockscreen.jpg"
+
+mkdir -p "$state_dir"
+
+if [ -e "$link" ]; then
+  if ! [ "$link" -ef "$copy" ]; then
+    cp -fL "$link" "$copy.tmp"
+    mv -f "$copy.tmp" "$copy"
+  fi
+elif [ -e "$copy" ]; then
+  echo "wallpaper-sync: $(readlink "$link" || echo "$link") is missing; falling back to last-good copy" >&2
+  ln -nsf "$copy" "$link"
+  if pgrep -x swaybg >/dev/null; then
+    pkill -x swaybg || true
+    # A transient service, not omarchy's backgrounded scope: this script runs
+    # inside a oneshot unit whose cgroup is killed when it exits.
+    uwsm-app -t service -s b -- swaybg -i "$link" -m fill
+  fi
+else
+  echo "wallpaper-sync: no wallpaper and no last-good copy" >&2
+  exit 0
+fi
+
+if [ -w "$sddm" ] && ! cmp -s "$copy" "$sddm"; then
+  cp -f "$copy" "$sddm"
+fi

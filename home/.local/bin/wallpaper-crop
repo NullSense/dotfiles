@@ -246,7 +246,10 @@ class Movements:
             time.sleep(0.5)  # stay well under Wikidata's anonymous rate limit
             try:
                 with urllib.request.urlopen(urllib.request.Request(url, headers=self.UA), timeout=15) as r:
-                    return json.load(r)
+                    data = json.load(r)
+                if "error" in data:  # API-level failure (e.g. throttling) arrives as HTTP 200
+                    raise OSError(f"wikidata: {data['error'].get('code')}: {data['error'].get('info')}")
+                return data
             except urllib.error.HTTPError as exc:
                 if exc.code != 429 or attempt == 3:
                     raise
@@ -258,19 +261,19 @@ class Movements:
         if artist not in self.cache:
             try:
                 hits = self._get(action="wbsearchentities", search=artist, language="en",
-                                 type="item", limit=7)["search"]
+                                 type="item", limit=7).get("search", [])
                 qid = next((h["id"] for h in hits if re.search(
                     r"painter|artist|sculptor|draughtsman", h.get("description", ""), re.I)), None)
                 movements = []
                 if qid:
-                    claims = self._get(action="wbgetclaims", entity=qid, property="P135")["claims"]
+                    claims = self._get(action="wbgetclaims", entity=qid, property="P135").get("claims", {})
                     ids = [c["mainsnak"]["datavalue"]["value"]["id"]
                            for c in claims.get("P135", []) if "datavalue" in c["mainsnak"]]
                     if ids:
                         ents = self._get(action="wbgetentities", ids="|".join(ids),
-                                         props="labels", languages="en")["entities"]
+                                         props="labels", languages="en").get("entities", {})
                         movements = [ents[i]["labels"]["en"]["value"] for i in ids
-                                     if "en" in ents[i].get("labels", {})]
+                                     if "en" in ents.get(i, {}).get("labels", {})]
                 self.cache[artist] = {"qid": qid, "movements": [m[:1].upper() + m[1:] for m in movements]}
                 self.dirty = True
             except OSError as exc:
@@ -598,6 +601,8 @@ def build(args) -> int:
         index[key] = Entry(rel, artist, title, year, src.width, src.height,
                            json.dumps(plan, separators=(",", ":")), key, stamp, meta=meta)
         changed += 1
+        if changed % 10 == 0:  # an interrupted build keeps its progress
+            save_index(index_path, index)
 
     if args.preview:
         return 0
@@ -626,7 +631,8 @@ def enrich(out: Path, index: dict[str, Entry]) -> int:
         styles = json.loads(e.meta).get("styles", []) if e.meta else []
         # Museum style terms when the sidecar has them, else the artist's
         # primary Wikidata movement (later P135 values are often noise).
-        mv = json.dumps(styles[:2] or movements.of(e.artist)[:1], ensure_ascii=False)
+        mv = json.dumps([m[:1].upper() + m[1:] for m in styles[:2] or movements.of(e.artist)[:1]],
+                        ensure_ascii=False)
         if e.movement != mv:
             e.movement = mv
             n += 1

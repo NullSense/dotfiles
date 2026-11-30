@@ -1,0 +1,80 @@
+diff --git a/src/data.rs b/src/data.rs
+index d58fa1f..a6f4875 100644
+--- a/src/data.rs
++++ b/src/data.rs
+@@ -95,6 +95,35 @@ thread_local! {
+     static PARENT_PENDING: Cell<bool> = const { Cell::new(false) };
+ }
+ 
++thread_local! {
++    // Queries sent to elephant whose results have not all arrived. Elephant
++    // identifies an item by a hash of its text, value and subtext and crashes on
++    // an identifier it no longer has (a nil menu in menus.Activate), so an item
++    // activated while its menu is being re-queried (Enter right after typing,
++    // or after an AsyncReload) is held and replayed on the fresh item at the same
++    // position once the results are in.
++    static QUERIES_IN_FLIGHT: Cell<u32> = const { Cell::new(0) };
++    static HELD_ACTIVATION: std::cell::RefCell<Option<(u32, String, Action)>> =
++        const { std::cell::RefCell::new(None) };
++}
++
++fn replay_held_activation() {
++    let Some((pos, query, action)) = HELD_ACTIVATION.with(|h| h.borrow_mut().take()) else {
++        return;
++    };
++    let response = with_window(|w| {
++        w.selection
++            .item(pos)
++            .and_downcast::<QueryResponseObject>()
++            .map(|o| o.response())
++    });
++    if let Some(r) = response
++        && let Some(provider) = r.item.as_ref().map(|i| i.provider.clone())
++    {
++        activate(Some(r), &provider, &query, &action);
++    }
++}
++
+ /// Back along the navigation history; false when there is none.
+ fn go_back() -> bool {
+     let Some((menu, pos)) = NAV_STACK.with(|s| s.borrow_mut().pop()) else {
+@@ -440,6 +469,10 @@ fn listen_loop() -> Result<(), Box<dyn std::error::Error>> {
+                     check_error();
+                     handle_changed_items();
+                     restore_selection_after_reload();
++                    QUERIES_IN_FLIGHT.set(QUERIES_IN_FLIGHT.get().saturating_sub(1));
++                    if QUERIES_IN_FLIGHT.get() == 0 {
++                        replay_held_activation();
++                    }
+                     set_keybind_hint();
+                     crate::ui::window::handle_preview();
+                 });
+@@ -664,7 +697,7 @@ fn query(text: &str) {
+                 eprintln!("send query socket error: {e}");
+                 handle_disconnect();
+             }
+-            _ => (),
++            _ => QUERIES_IN_FLIGHT.set(QUERIES_IN_FLIGHT.get() + 1),
+         }
+     }
+ }
+@@ -719,6 +752,8 @@ fn handle_emergency() {
+ 
+ fn handle_disconnect() {
+     set_is_connected(false);
++    QUERIES_IN_FLIGHT.set(0);
++    HELD_ACTIVATION.with(|h| h.borrow_mut().take());
+ 
+     thread::spawn(|| {
+         while let Err(err) = init_socket() {
+@@ -778,6 +813,10 @@ pub fn activate(item_option: Option<QueryResponse>, provider: &str, query: &str,
+             return;
+         }
+         PARENT_PENDING.set(true);
++    } else if item_option.is_some() && QUERIES_IN_FLIGHT.get() > 0 {
++        let pos = with_window(|w| w.selection.selected());
++        HELD_ACTIVATION.with(|h| *h.borrow_mut() = Some((pos, query.to_string(), action.clone())));
++        return;
+     }
+ 
+     let cfg = get_config();

@@ -249,6 +249,30 @@ def test_hyprlock_blocks_copy_the_look() -> None:
     assert "# note" not in text and "~/x" not in text
 
 
+def test_preferred_fit(tmp: Path) -> None:
+    """A painting's fit: the variant last picked for it, else full for square-ish works,
+    else smart; a remembered fit the painting no longer has falls back to the rule."""
+    wc.FITS = tmp / "fits"
+    plan = {"smart": {"box": [0, 0, 4, 2], "kept": 0.9}, "closer": {"box": [0, 0, 3, 2], "kept": 0.8},
+            "full": {"box": [0, 0, 4, 3], "kept": 1.0}}
+    wide = wc.Entry("crops/A/W.jpg", "A", "W", "", 4000, 2600, json.dumps(plan), "/s/W.jpg", "1:1")
+    square = wc.Entry("crops/A/S.jpg", "A", "S", "", 4000, 3600, json.dumps(plan), "/s/S.jpg", "1:1")
+    assert wc.preferred_fit(wide, {}) == "smart"
+    assert wc.preferred_fit(square, {}) == "full"
+    wc.remember_fit("/s/W.jpg", "closer")
+    wc.remember_fit("/s/S.jpg", "closest")  # not in this plan
+    fits = wc.read_fits()
+    assert fits == {"/s/W.jpg": "closer", "/s/S.jpg": "closest"}
+    assert wc.preferred_fit(wide, fits) == "closer"
+    assert wc.preferred_fit(square, fits) == "full"
+
+
+def test_time_bands_cover_the_day() -> None:
+    names = [wc.time_band(h)[0] for h in range(24)]
+    assert names[4] == "night" and names[5] == "morning" and names[11] == "day" and names[20] == "evening"
+    assert names[21] == "night" and names[0] == "night"
+
+
 def main() -> int:
     tests = [v for k, v in list(globals().items()) if k.startswith("test_")]
     for t in tests:

@@ -1,17 +1,23 @@
--- Flat wallpaper list: omarchy's Style → Background entry point. The richer
--- browser is wallpaperHome (wallpaper-picker, SUPER+CTRL+SPACE).
--- Painting entries and fit options come from ../wallpaper/lib.lua; theme
--- backgrounds are appended and apply as-is.
+-- omarchy's Style → Background entry point: the same grid as the wallpaper picker
+-- home (wallpaperHome), plus the current theme's own backgrounds, which apply
+-- as-is. See ../wallpaper/lib.lua.
 Name = "omarchyBackgroundSelector"
 NamePretty = "Wallpapers"
 Cache = false
 HideFromProviderlist = true
 FixedOrder = true
+SearchPriority = { "keywords" }
 
 local W = dofile(os.getenv("HOME") .. "/.config/elephant/wallpaper/lib.lua")
 
+local MENUS = { details = "omarchyBackgroundDetails", shelf = "wallpaperShelf", browse = "wallpaperBrowse",
+                settings = "wallpaperSettings" }
+
 function GetEntries(query)
-  local entries = W.painting_entries(W.read_index(), "wallpaperVariants", query)
+  local entries = W.home_entries(query, MENUS)
+  if query and query ~= "" then
+    return entries
+  end
   local current = W.current()
   local tf = io.open(W.home .. "/.config/omarchy/current/theme.name", "r")
   local theme = tf and tf:read("*l") or nil
@@ -28,10 +34,10 @@ function GetEntries(query)
       for path in h:lines() do
         local name = path:match("([^/]+)$"):gsub("%.[^%.]+$", ""):gsub("[-_]", " ")
         table.insert(entries, {
-          Text = name,
-          Subtext = (current == path and "● current  ·  " or "") .. "theme background" .. (theme and ("  ·  " .. theme) or ""),
+          Text = (current == path and "● " or "") .. name,
+          Subtext = "theme background" .. (theme and ("  ·  " .. theme) or ""),
           Value = path,
-          Keywords = { "theme" },
+          Icon = path,
           Actions = { activate = "omarchy-theme-bg-set " .. W.sh(path) },
           Preview = path,
           PreviewType = "file",

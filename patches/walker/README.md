@@ -23,6 +23,17 @@ has two bugs that make that impossible:
   after a grid menu every later menu (the picker's facet lists) stayed a grid.
   A provider without its own entry now gets the layout's column count back.
 
+## 0003: reachable key hints, cursor kept on Esc
+
+- Key hints show only what a key actually does. Walker runs the first configured
+  action an item has for a key, so the picker binds Return to "apply" and, for
+  tiles without it (collections, shortcuts), to "open"; the hint bar used to
+  list both. Hints now drop an action whose key or action is already shown.
+- Going back to a menu (Esc = menus:parent) restores the tile you left it on:
+  opening a submenu remembers the menu's selected position, and returning to it
+  re-selects it once the results arrive (the patch 0001 mechanism). The history
+  is cleared when the window closes.
+
 ## Install
 
 Installed as `~/.local/bin/walker` (ahead of `/usr/bin/walker` from walker-bin

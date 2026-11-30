@@ -12,7 +12,10 @@
 # Unit: ~/.config/systemd/user/wallpaper-library-watch.service
 set -u
 
-QUIET=${WALLPAPER_WATCH_QUIET:-90}
+# 20 s: a harpe download writes the image, then its .json sidecar, within
+# seconds; a batch keeps the folder busy, so it still becomes one build. Builds
+# are incremental (only new or changed paintings; ~1 s when nothing changed).
+QUIET=${WALLPAPER_WATCH_QUIET:-20}
 SOURCES=("$HOME/Pictures/wallpapers/originals")  # wallpaper-crop's only source
 LOG="${XDG_STATE_HOME:-$HOME/.local/state}/wallpaper/build.log"
 mkdir -p "$(dirname "$LOG")"

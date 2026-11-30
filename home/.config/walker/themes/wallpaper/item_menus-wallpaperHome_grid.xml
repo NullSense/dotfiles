@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- A painting as a grid tile (wallpaper picker painting lists, [columns] in
+<!-- A tile in the wallpaper picker grids (painting, collection, shortcut or fit; [columns] in
      walker's config.toml): its smart-crop tile.jpg (the entry's Icon, a 640x360
      file walker loads into the GtkPicture) over title and artist. The same file
-     serves every painting-list menu: the other item_menus-*_grid.xml are links
+     serves every picker grid: the other item_menus-*_grid.xml are links
      to it. Needs the patched walker (~/.dotfiles/patches/walker/0002-*), which
      reads per-provider grid templates. -->
 <interface>

@@ -38,12 +38,18 @@ A source is reprocessed only when its size/mtime changes. Directories starting
 with "_" or "." (e.g. harpe/_upscaled) are skipped.
 
   wallpaper-crop                          # update library from default sources
-  wallpaper-crop --set VARIANT SOURCE     # render if needed and make it the wallpaper
+  wallpaper-crop --set VARIANT SOURCE     # render if needed and make it the wallpaper; VARIANT
+                                          # "auto" = the painting's fit (see Fits), any other is
+                                          # remembered as its fit
   wallpaper-crop --random [all|favorites] # apply the next painting (cycle modes, see Cycle)
   wallpaper-crop --cycle KEY[=VALUE]      # pool=favorites|all, time-of-day|spread|accent=on|off
+  wallpaper-crop --cycle-status           # JSON: modes and what they pick from right now
   wallpaper-crop --restore                # re-apply the current wallpaper on every monitor
   wallpaper-crop --fav SOURCE             # toggle favorite
-Favorites, recently applied paintings and cycle modes live in ~/.local/state/wallpaper/.
+Favorites, recently applied paintings, fits and cycle modes live in ~/.local/state/wallpaper/.
+Fits: a painting's fit is the variant last picked for it (STATE/fits), else "full" for
+square-ish works (w/h < SQUARE; any 16:9 crop loses too much) and "smart" otherwise. The
+picker (elephant lib.lua M.fit_of), --set auto and the auto-cycle all use it.
   wallpaper-crop --preview DIR SRC...     # debug overlays: heatmap + variant boxes
 
 The models run in the local model stack, not in this process: DeepGaze MSDB and
@@ -1226,13 +1232,44 @@ def monitor_files(out: Path, e: Entry, variant: str, base: tuple[int, int],
     return [(name, (w, h), screen_file(out, e, variant, base, (w, h))) for name, w, h in mons]
 
 
+FITS = STATE / "fits"   # source<TAB>variant: the fit last picked for a painting
+SQUARE = 1.25           # w/h below which a painting defaults to the uncropped "full"
+
+
+def read_fits() -> dict[str, str]:
+    try:
+        lines = FITS.read_text().splitlines()
+    except OSError:
+        return {}
+    return dict(l.rsplit("\t", 1) for l in lines if "\t" in l)
+
+
+def preferred_fit(e: "Entry", fits: dict[str, str]) -> str:
+    boxes = e.boxes()
+    if fits.get(e.source) in boxes:
+        return fits[e.source]
+    return "full" if e.src_h and e.src_w / e.src_h < SQUARE and "full" in boxes else "smart"
+
+
+def remember_fit(source: str, variant: str) -> None:
+    fits = read_fits()
+    fits[source] = variant
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = FITS.with_suffix(".tmp")
+    tmp.write_text("".join(f"{s}\t{v}\n" for s, v in sorted(fits.items())))
+    os.replace(tmp, FITS)
+
+
 def set_wallpaper(args) -> int:
     variant, source = args.set
-    if variant not in VARIANTS:
-        sys.exit(f"unknown variant {variant!r}; one of {', '.join(VARIANTS)}")
+    if variant != "auto" and variant not in VARIANTS:
+        sys.exit(f"unknown variant {variant!r}; auto or one of {', '.join(VARIANTS)}")
     e = load_index(args.out / "index.tsv").get(str(Path(source).expanduser().resolve()))
     if e is None:
         sys.exit(f"not in the library: {source} (run wallpaper-crop first)")
+    chosen = variant != "auto"
+    if not chosen:
+        variant = preferred_fit(e, read_fits())
     variant = variant if variant in e.boxes() else "smart"  # 16:9 sources only have smart
     files = monitor_files(args.out, e, variant, parse_size(args.size), detect_monitors())
     target = args.out / variant_rel(e, variant)
@@ -1241,6 +1278,8 @@ def set_wallpaper(args) -> int:
     rc = apply_background(target, files)
     if rc == 0:
         remember("recent", e.source, limit=40)
+        if chosen:
+            remember_fit(e.source, variant)
     return rc
 
 
@@ -1353,11 +1392,11 @@ def sync_screens(args) -> int:
 #   accent       window borders take a colour from the wallpaper (off restores)
 CYCLE = STATE / "cycle.json"
 CYCLE_DEFAULTS = {"pool": "favorites", "time_of_day": False, "spread": False, "accent": False}
-TIME_MOODS = [  # (from hour, to hour, moods that fit)
-    (5, 11, {"Sunrise", "Golden light", "Daylight", "Mist"}),
-    (11, 17, {"Daylight", "Serene", "Golden light"}),
-    (17, 21, {"Sunset", "Golden light"}),
-    (21, 5, {"Night", "Moonlight", "Brooding", "Storm", "Apocalyptic"}),
+TIME_MOODS = [  # (from hour, to hour, name, moods that fit)
+    (5, 11, "morning", {"Sunrise", "Golden light", "Daylight", "Mist"}),
+    (11, 17, "day", {"Daylight", "Serene", "Golden light"}),
+    (17, 21, "evening", {"Sunset", "Golden light"}),
+    (21, 5, "night", {"Night", "Moonlight", "Brooding", "Storm", "Apocalyptic"}),
 ]
 TIME_MIN = 6        # fewer fitting paintings in the pool: use the whole pool
 SPREAD_RECENT = 5   # compared against the last N shown
@@ -1383,9 +1422,14 @@ def write_cycle(d: dict) -> None:
     os.replace(tmp, CYCLE)
 
 
+def time_band(hour: int) -> tuple[str, set[str]]:
+    """(name, moods) of the TIME_MOODS band the hour falls in."""
+    return next((n, m) for a, b, n, m in TIME_MOODS if (a <= hour < b if a < b else (hour >= a or hour < b)))
+
+
 def time_pool(pool: list[str], moods: dict[str, list[str]], hour: int) -> set[str] | None:
     """Paintings in `pool` whose mood fits the hour; None (= no filter) if too few."""
-    want = next(m for a, b, m in TIME_MOODS if (a <= hour < b if a < b else (hour >= a or hour < b)))
+    want = time_band(hour)[1]
     fit = {s for s in pool if want & set(moods.get(s, []))}
     return fit if len(fit) >= TIME_MIN else None
 
@@ -1586,25 +1630,56 @@ def gaming() -> bool:
         return False
 
 
+def cycle_pool(index: dict[str, "Entry"], which: str) -> list[str]:
+    """Sources the cycle picks from: the favourites (all paintings if none) or all."""
+    pool = list(index)
+    if which == "favorites" and (STATE / "favorites").exists():
+        favs = [l for l in (STATE / "favorites").read_text().splitlines() if l in index]
+        pool = favs or pool
+    return pool
+
+
+def recent_list() -> list[str]:
+    path = STATE / "recent"
+    return [l for l in path.read_text().splitlines() if l] if path.exists() else []
+
+
+def cycle_status(args) -> int:
+    """--cycle-status: the cycle modes and what each picks from right now, as JSON
+    (the picker's Settings shows it, so a mode's effect is visible before the next
+    change)."""
+    import datetime
+    index = load_index(args.out / "index.tsv")
+    modes = read_cycle()
+    pool = cycle_pool(index, modes["pool"])
+    band, want = time_band(datetime.datetime.now().hour)
+    fitting = [s for s in pool if want & set((json.loads(index[s].tags).get("mood") or []) if index[s].tags else [])]
+    store = Embeddings(args.out / "embeddings.npz")
+    too_close = spread_filter({s: v for s, (_, v) in store.rows.items()}, recent_list())
+    held = sum(1 for s in pool if too_close and too_close(s))
+    print(json.dumps({
+        **{k: modes[k] for k in CYCLE_DEFAULTS},
+        "now": {"pool_size": len(pool), "band": band, "band_moods": sorted(want), "fitting": len(fitting),
+                "time_filters": len(fitting) >= TIME_MIN, "held_back": held, "recent": SPREAD_RECENT},
+    }))
+    return 0
+
+
 def surprise(args) -> int:
     """Apply the next painting (see pick_next) from the cycle pool: favourites or
     the whole library (cycle.json `pool`, or `--random all|favorites`), with the
-    time-of-day and spread-out modes when on. Square-ish works get the uncropped
-    "full" variant, which reads better than any crop."""
+    time-of-day and spread-out modes when on. Each painting gets its fit (see Fits)."""
     import datetime
     import random
     index = load_index(args.out / "index.tsv")
     modes = read_cycle()
     which = modes["pool"] if args.random == "cycle" else args.random
-    pool = list(index)
-    if which == "favorites" and (STATE / "favorites").exists():
-        favs = [l for l in (STATE / "favorites").read_text().splitlines() if l in index]
-        pool = favs or pool
+    pool = cycle_pool(index, which)
     if not pool:
         sys.exit("wallpaper library is empty (run wallpaper-crop)")
     found = entry_for_file(args.out, index, Path(os.path.realpath(LINK)))
     current = found[0].source if found else None
-    recent = [l for l in (STATE / "recent").read_text().splitlines() if l] if (STATE / "recent").exists() else []
+    recent = recent_list()
 
     allowed = too_close = None
     if modes["time_of_day"]:
@@ -1620,9 +1695,7 @@ def surprise(args) -> int:
     STATE.mkdir(parents=True, exist_ok=True)
     bag_path.write_text("\n".join(bag) + ("\n" if bag else ""))
 
-    e = index[pick]
-    square = e.src_h and e.src_w / e.src_h < 1.25
-    args.set = ["full" if square and "full" in e.boxes() else "smart", pick]
+    args.set = ["auto", pick]
     return set_wallpaper(args)
 
 
@@ -1639,6 +1712,7 @@ def main() -> int:
                     help="apply the next painting; the pool defaults to the cycle mode's")
     ap.add_argument("--cycle", metavar="KEY[=VALUE]",
                     help="set a cycle mode: pool[=favorites|all], time-of-day, spread, accent[=on|off] (bare = toggle)")
+    ap.add_argument("--cycle-status", action="store_true", help="print the cycle modes and their effect now (JSON)")
     ap.add_argument("--restore", action="store_true", help="re-apply the current wallpaper on every monitor")
     ap.add_argument("--sync-screens", action="store_true",
                     help="refresh the per-monitor lock/login copies of the current wallpaper (wallpaper-sync)")
@@ -1658,6 +1732,8 @@ def main() -> int:
         return 0
     if args.cycle:
         return set_cycle(args.cycle)
+    if args.cycle_status:
+        return cycle_status(args)
     if args.restore:
         return restore(args)
     if args.sync_screens:

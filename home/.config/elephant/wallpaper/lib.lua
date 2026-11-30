@@ -1,22 +1,30 @@
 -- Shared code for the wallpaper picker menus (~/.config/elephant/menus/wallpaper_*.lua
--- and omarchy_background_selector.lua). Loaded with dofile(); lives outside
--- menus/ so elephant doesn't treat it as a menu.
+-- and omarchy_background_*.lua). Loaded with dofile(); lives outside menus/ so
+-- elephant doesn't treat it as a menu.
 --
 -- Data: index.tsv that `wallpaper-crop` writes in ~/Pictures/wallpapers
--- (artist/title/year/resolution, crop variants, CLIP subject/mood tags,
--- palette, movement, harpe sidecar metadata) plus favorites/recent lists in
--- ~/.local/state/wallpaper/.
+-- (artist/title/year/resolution, crop variants, Clipstral subject/mood tags,
+-- palette, movement, harpe sidecar metadata, nearest paintings) plus the
+-- favorites/recent/fits lists in ~/.local/state/wallpaper/.
 --
--- Navigation (each level keeps the big preview):
---   wallpaperHome ─┬─ facet kinds ─→ wallpaperFacet ─→ wallpaperWorks ─→ wallpaperWorksFit
---                  └─ all/favorites/recent ─→ wallpaperList ─→ wallpaperListFit
---   every fit menu ─→ "More like this" ─→ <fit>Similar… e.g. wallpaperListSimilar ─→ wallpaperListSimilarFit
--- A submenu learns what was picked from lastMenuValue(<parent menu>), so each
--- parent has its own similar/fit pair (wallpaper_*_similar*.lua).
--- Painting lists (and "More like this") show as a grid of painting tiles in walker
--- (Icon = .thumbs/…/tile.jpg; columns and tile template in walker's config.toml
--- and themes/wallpaper/item_menus-*_grid.xml); the big pane previews the selected
--- painting's 2560x1440 smart crop. Fit menus preview each option's own render.
+-- Picker (wallpaper-picker, SUPER+CTRL+SPACE): every screen is a grid of tiles
+-- beside a big preview (walker theme "wallpaper", [columns] in its config.toml).
+--
+--   wallpaperHome ──┬─ painting ─Ctrl+O→ wallpaperDetails (fits + similar paintings)
+--                   ├─ ★ Favourites / Recent / matching collection → wallpaperShelf ─→ wallpaperShelfDetails
+--                   ├─ Browse → wallpaperBrowse (every collection) → wallpaperCollection ─→ wallpaperCollectionDetails
+--                   └─ Auto-cycle & library → wallpaperSettings
+--   omarchyBackgroundSelector (omarchy's Style → Background) = the home grid
+--                   + theme backgrounds; details in omarchyBackgroundDetails
+--
+-- One set of keys on every painting tile, in every grid:
+--   Enter   apply it with its fit (M.fit_of), close
+--   Ctrl+O  its fit options and the paintings most like it (details menu)
+--   Ctrl+F  toggle favourite
+--   Esc     back (each menu's Parent)
+-- Other tiles (shortcuts, collections, fits) do what they show on Enter.
+-- Several *Details/*Shelf menus exist only because elephant's Parent (Esc
+-- target) is fixed per menu; their entries all come from the functions here.
 
 local M = {}
 
@@ -216,17 +224,6 @@ local function push(t, ...)
 end
 M.push = push
 
--- Search keywords: everything a person might type to find this painting.
-local function keywords(r)
-  local k = push({}, r.artist, r.year, r.title, M.era(r), r.info.museum)
-  for _, group in ipairs({ r.movements, r.genres, r.tag.subject or {}, r.tag.mood or {}, r.tag.palette or {}, r.info.styles or {}, r.info.keywords or {} }) do
-    for _, v in ipairs(group) do
-      push(k, v)
-    end
-  end
-  return k
-end
-
 -- ── search ──────────────────────────────────────────────────────────────────
 -- Elephant matches the whole query as one fzf pattern against each field
 -- separately, so "moonlit turner" (words in different fields) or a typo finds
@@ -278,12 +275,15 @@ local function osa(a, b, maxd)
   return prev[lb]
 end
 
--- Searchable fields of a painting with weights.
-local function fields(r)
+-- Searchable fields of a painting with weights; `ctx` adds favourite/current.
+local function fields(r, ctx)
   local f = {
     { r.title, 3 }, { r.artist ~= "" and r.artist or "my backgrounds", 3 },
     { r.year, 2 }, { M.era(r), 1 }, { r.info.museum, 1 },
   }
+  if ctx and ctx.favs[r.source] then
+    table.insert(f, { "favourite favorite", 1 })
+  end
   for _, group in ipairs({ r.movements, r.genres, r.tag.subject or {}, r.tag.mood or {}, r.tag.palette or {} }) do
     for _, v in ipairs(group) do
       table.insert(f, { v, 2 })
@@ -322,9 +322,9 @@ local function word_score(t, text)
 end
 
 -- nil when some query word matches nothing; else (score, tier 0..2).
-function M.match(query_words, r)
+-- `fs` is a list of { text, weight } (fields(row) for a painting).
+function M.match(query_words, fs)
   local total, tier = 0, 0
-  local fs = fields(r)
   for _, t in ipairs(query_words) do
     local best = 0
     for _, f in ipairs(fs) do
@@ -341,171 +341,569 @@ function M.match(query_words, r)
   return total, tier
 end
 
--- Filter + rank painting entries for a non-empty query (see block comment).
-function M.search(pairs_, query)
-  local words = tokens(query)
-  if #query < 2 or #words == 0 then
-    return nil -- let elephant's default fuzzy handle 1-char queries
+
+-- ── fits ─────────────────────────────────────────────────────────────────────
+-- A painting's fit: the one last picked for it in a details grid (wallpaper-crop
+-- --set VARIANT records it in STATE/fits), else Full for square-ish works (any
+-- 16:9 crop of w/h < SQUARE loses too much) and Smart otherwise. Same rule as
+-- wallpaper-crop's preferred_fit, which `--set auto` and the auto-cycle use.
+M.SQUARE = 1.25
+
+function M.read_fits()
+  local fits = {}
+  local fh = io.open(M.state .. "/fits", "r")
+  if fh then
+    for line in fh:lines() do
+      local src, v = line:match("^(.*)\t(%a+)$")
+      if src then
+        fits[src] = v
+      end
+    end
+    fh:close()
   end
+  return fits
+end
+
+function M.fit_of(row, fits)
+  local v = fits[row.source]
+  if v and row.plan[v] then
+    return v
+  end
+  local w, h = tonumber(row.src_w), tonumber(row.src_h)
+  if w and h and h > 0 and w / h < M.SQUARE and row.plan.full then
+    return "full"
+  end
+  return "smart"
+end
+
+-- Everything a painting tile needs besides its row, read once per GetEntries.
+function M.context()
+  local _, favs = M.read_list("favorites")
+  return { current = M.current(), favs = favs, fits = M.read_fits() }
+end
+
+-- ── submenu values ───────────────────────────────────────────────────────────
+-- Values that open a submenu carry a per-render nonce ("value\tnonce"): elephant
+-- keeps only each menu's last activated value, and the nonce lets a details
+-- menu tell a fresh pick in its parent from the one it already showed.
+local NONCE = string.format("%d.%d", os.time(), math.floor(os.clock() * 1e6))
+
+local function tagged(v)
+  return v .. "\t" .. NONCE
+end
+
+local function untag(v)
+  return ((v or ""):gsub("\t[^\t]*$", ""))
+end
+
+-- What the user picked in `menu` (its last activated value, nonce removed).
+function M.picked(menu)
+  return untag(lastMenuValue(menu))
+end
+
+-- The painting a details menu shows: the one its parent opened it for, until
+-- Ctrl+O on a similar painting re-focuses it (M.focus, a lua: action).
+-- state() = { parent value seen, focused source }, per menu, in elephant.
+function M.subject(parent)
+  local pv = lastMenuValue(parent) or ""
+  local st = state()
+  if st[1] ~= pv then
+    setState({ pv, "" })
+    return untag(pv)
+  end
+  return (st[2] and st[2] ~= "") and st[2] or untag(pv)
+end
+
+function M.focus(value)
+  local st = state()
+  setState({ st[1] or "", untag(value) })
+end
+
+-- ── search ranking ───────────────────────────────────────────────────────────
+-- The Lua side decides which entries match and in what order; elephant still
+-- fuzzy-scores every entry against the query and sorts by score, ties by text.
+-- So every hit gets Keywords = { query } (the menus set SearchPriority =
+-- { "keywords" }, so all hits score the same) and an invisible rank prefix on
+-- its text: 5 base-4 digits of zero-width characters, which sort bytewise in
+-- UTF-8 as U+200B < U+200C < U+200D < U+2060 and render as nothing.
+local ZW = { "\226\128\139", "\226\128\140", "\226\128\141", "\226\129\160" }
+
+local function rank_prefix(i)
+  local s = ""
+  for _ = 1, 5 do
+    s = ZW[i % 4 + 1] .. s
+    i = math.floor(i / 4)
+  end
+  return s
+end
+
+local function ranked(entries, query)
+  for i, e in ipairs(entries) do
+    e.Text = rank_prefix(i) .. e.Text
+    e.Keywords = { query }
+  end
+  return entries
+end
+
+-- Semantic search: Clipstral text → painting image embeddings, through the
+-- model server's /v1/rank (llama-swap entry wallpaper-vision, ~10 ms warm).
+-- Returns { source = score } plus the best score, or nil when the server isn't
+-- answering in time (then it is started in the background for the next query).
+local RANK_URL = "http://127.0.0.1:9292/upstream/wallpaper-vision/v1/rank"
+
+function M.semantic(query)
+  if #query < 3 then
+    return nil
+  end
+  local body = jsonEncode({ query = query, vectors = M.lib .. "/embeddings.npz", top_k = 60,
+                            template = "a painting of {}" })
+  local cmd = "curl -sf --max-time 0.8 -H 'content-type: application/json' -d " .. M.sh(body) .. " " .. RANK_URL
+  local p = io.popen(cmd .. " 2>/dev/null")
+  local out = p and p:read("*a") or ""
+  if p then
+    p:close()
+  end
+  local d = out ~= "" and jsonDecode(out) or nil
+  if not d or not d.results or #d.results == 0 then
+    M.warm()
+    return nil
+  end
+  local scores = {}
+  for _, r in ipairs(d.results) do
+    scores[r.id] = tonumber(r.score)
+  end
+  return scores, tonumber(d.results[1].score)
+end
+
+-- Load Clipstral in the background (the picker calls this when it opens).
+function M.warm()
+  local body = jsonEncode({ query = "warm up", vectors = M.lib .. "/embeddings.npz", top_k = 1 })
+  os.execute("(curl -sf --max-time 60 -H 'content-type: application/json' -d " .. M.sh(body) .. " "
+             .. RANK_URL .. " >/dev/null 2>&1 &)")
+end
+
+-- Paintings for `query`: keyword matches (every word in some field; whole word
+-- beats fuzzy beats typo) and paintings that look like it (Clipstral), fused.
+-- A keyword tier always outranks a look-alike; within a tier the closer look
+-- wins. Look-alikes alone count when within SEM_BAND of the best.
+local SEM_BAND = 0.06
+local TIER_WEIGHT = { [0] = 3, [1] = 1.5, [2] = 0.6 }
+
+function M.search_rows(rows, query, ctx)
+  local words = tokens(query)
+  if #words == 0 then
+    return rows
+  end
+  local sem, best = M.semantic(query)
   local hits = {}
-  for _, p in ipairs(pairs_) do
-    local score, tier = M.match(words, p.row)
-    if score then
-      table.insert(hits, { e = p.entry, score = score, tier = tier, title = p.row.title })
+  for _, r in ipairs(rows) do
+    local score, tier = M.match(words, fields(r, ctx))
+    local s = sem and sem[r.source]
+    local look = (s and best and s > best - SEM_BAND) and (s - (best - SEM_BAND)) / SEM_BAND or 0
+    if score or look > 0 then
+      local kw = score and (TIER_WEIGHT[tier] + math.min(score, 30) / 100) or 0
+      table.insert(hits, { row = r, total = kw + look, title = r.title })
     end
   end
   table.sort(hits, function(a, b)
-    if a.tier ~= b.tier then return a.tier < b.tier end
-    if a.score ~= b.score then return a.score > b.score end
+    if a.total ~= b.total then return a.total > b.total end
     return a.title < b.title
   end)
   local out = {}
   for i, h in ipairs(hits) do
-    -- tier and score half within the tier → 0..5 leading spaces
-    local half = (i > 1 and h.tier == hits[i - 1].tier and h.score < hits[1].score * 0.6) and 1 or 0
-    h.e.Keywords = { (" "):rep(h.tier * 2 + half) .. query }
-    table.insert(out, h.e)
+    out[i] = h.row
   end
   return out
 end
 
--- One painting row → elephant entry that opens `fit_menu` on Enter.
-function M.painting_entry(r, current, favs, fit_menu)
-  local meta = {}
-  if M.is_current(r, current) then
-    table.insert(meta, "● current")
-  end
-  if favs[r.source] then
-    table.insert(meta, "★")
-  end
-  table.insert(meta, r.artist ~= "" and r.artist or "My backgrounds")
-  if r.year ~= "" then
-    table.insert(meta, r.year)
-  end
-  local what = push({}, (r.tag.subject or {})[1], (r.tag.mood or {})[1])
-  if #what > 0 then
-    table.insert(meta, table.concat(what, ", "))
-  end
-  table.insert(meta, r.src_w .. "×" .. r.src_h)
-  if r.plan.closer then
-    table.insert(meta, "keeps " .. M.pct(r.plan.smart.kept))
-  end
-  if r.pixels and r.pixels ~= "" then
-    table.insert(meta, "enhanced") -- built from an AI-upscaled/cleaned copy; original kept
-  elseif r.plan.smart and (r.plan.smart.box[3] - r.plan.smart.box[1]) < 2560 then
-    table.insert(meta, "low-res")
-  end
-  -- Square-ish works (Malevich, af Klint, Hammershøi interiors) lose too much to
-  -- any 16:9 crop; their composition reads best uncropped.
-  local w, h = tonumber(r.src_w), tonumber(r.src_h)
-  if w and h and h > 0 and w / h < 1.25 then
-    table.insert(meta, "square, try Full painting")
-  end
-  return {
-    Text = r.title,
-    Subtext = table.concat(meta, "  ·  "),
-    Value = r.source,
-    Keywords = keywords(r),
+-- ── tiles ────────────────────────────────────────────────────────────────────
+local function count(n, word)
+  return n .. " " .. word .. (n == 1 and "" or "s")
+end
+M.count = count
+
+-- A painting tile. `details` = submenu for Ctrl+O; `focus` = true in a details
+-- menu, where Ctrl+O re-focuses that menu on the painting instead.
+function M.painting(r, ctx, details, focus)
+  local fit = M.fit_of(r, ctx.fits)
+  local mark = (M.is_current(r, ctx.current) and "● " or "") .. (ctx.favs[r.source] and "★ " or "")
+  local e = {
+    Text = mark .. r.title,
+    Subtext = table.concat(push({}, r.artist ~= "" and r.artist or "My backgrounds", r.year), "  ·  "),
+    Value = tagged(r.source),
     Icon = M.tile(r),
-    Preview = M.thumb(r),
+    Preview = M.thumb(r, fit),
     PreviewType = "file",
-    SubMenu = fit_menu,
-    Actions = { favorite = "wallpaper-crop --fav " .. M.sh(r.source) },
+    Actions = {
+      activate = "wallpaper-crop --set auto " .. M.sh(r.source),
+      favorite = "wallpaper-crop --fav " .. M.sh(r.source),
+    },
+  }
+  if focus then
+    e.Actions.details = "lua:Focus"
+  elseif details then
+    e.SubMenu = details
+  end
+  return e
+end
+
+-- Collections: every value of the browsable facets with at least 2 paintings.
+-- Genres stay searchable but aren't browsed (they repeat the subjects).
+local BROWSE = {
+  { key = "movement", label = "Movement" }, { key = "artist", label = "Artist" },
+  { key = "subject", label = "Subject" }, { key = "mood", label = "Light & mood" },
+  { key = "palette", label = "Palette" }, { key = "era", label = "Era" },
+}
+
+-- The painting that represents a group: a favourite if any, else the best crop.
+local function cover(rows, ctx)
+  local best
+  for _, r in ipairs(rows) do
+    local fav = ctx.favs[r.source] and 1 or 0
+    local kept = r.plan.smart and tonumber(r.plan.smart.kept) or 0
+    local s = fav * 2 + kept
+    if not best or s > best.s then
+      best = { r = r, s = s }
+    end
+  end
+  return best and best.r
+end
+
+function M.collections(rows)
+  local out = {}
+  for _, b in ipairs(BROWSE) do
+    local f = M.facet(b.key)
+    local groups, order = {}, {}
+    for _, r in ipairs(rows) do
+      for _, v in ipairs(f.values(r)) do
+        if not groups[v] then
+          groups[v] = {}
+          table.insert(order, v)
+        end
+        table.insert(groups[v], r)
+      end
+    end
+    table.sort(order, function(a, c) return #groups[a] > #groups[c] or (#groups[a] == #groups[c] and a < c) end)
+    for _, v in ipairs(order) do
+      if #groups[v] >= 2 and v ~= "Unclassified" and v ~= "Undated" then -- not real collections
+        table.insert(out, { spec = b.key .. "\t" .. v, name = v, label = b.label, rows = groups[v] })
+      end
+    end
+  end
+  return out
+end
+
+-- The paintings of a collection spec "kind\tvalue" (kind "list": favorites/recent).
+function M.rows_for(spec, rows)
+  local kind, value = spec:match("^([^\t]*)\t(.*)$")
+  if kind == "list" then
+    local by_source = {}
+    for _, r in ipairs(rows) do
+      by_source[r.source] = r
+    end
+    local out = {}
+    for _, s in ipairs((M.read_list(value))) do
+      if by_source[s] then
+        table.insert(out, by_source[s])
+      end
+    end
+    return out
+  end
+  local f = kind and M.facet(kind)
+  if not f then
+    return nil
+  end
+  local out = {}
+  for _, r in ipairs(rows) do
+    if M.has(f.values(r), value) then
+      table.insert(out, r)
+    end
+  end
+  return out
+end
+
+local function collection_tile(c, menu, ctx)
+  local r = cover(c.rows, ctx)
+  return {
+    Text = c.name,
+    Subtext = c.label .. "  ·  " .. count(#c.rows, "painting"),
+    Value = tagged(c.spec),
+    SubMenu = menu,
+    Icon = r and M.tile(r) or nil,
+    Preview = r and M.thumb(r, M.fit_of(r, ctx.fits)) or nil,
+    PreviewType = r and "file" or nil,
   }
 end
 
-function M.painting_entries(rows, fit_menu, query)
-  local current = M.current()
-  local _, favs = M.read_list("favorites")
-  local entries, pairs_ = {}, {}
-  for _, r in ipairs(rows) do
-    local e = M.painting_entry(r, current, favs, fit_menu)
-    table.insert(entries, e)
-    table.insert(pairs_, { entry = e, row = r })
-  end
-  if query and query ~= "" then
-    local found = M.search(pairs_, query)
-    if found then
-      return found
-    end
-    return entries
-  end
-  -- Stable order (index: artist, year, title); the current wallpaper is
-  -- marked, not moved, so rows never jump around between opens.
-  return entries
-end
-
--- Second step: how to fit the painting with source `source` to 16:9.
-local VARIANTS = {
-  { "smart", "Smart crop", "largest 16:9 window, placed where the eye goes" },
-  { "closer", "Closer", "85% zoom on the focal area" },
-  { "closest", "Closest", "70% zoom on the focal area" },
-  { "center", "Centered crop", "plain center crop, for comparison" },
-  { "full", "Full painting", "uncropped, bars in the painting's own edge colour" },
-}
-
-local function find(rows, source)
-  for _, r in ipairs(rows) do
-    if r.source == source then
-      return r
+-- Collections matching every query word (name strongly, kind weakly), best first.
+local function search_collections(cols, query)
+  local words = tokens(query)
+  local hits = {}
+  for _, c in ipairs(cols) do
+    local score, tier = M.match(words, { { c.name, 3 }, { c.label, 1 } })
+    if score and tier == 0 then
+      table.insert(hits, { c = c, score = score })
     end
   end
+  table.sort(hits, function(a, b)
+    if a.score ~= b.score then return a.score > b.score end
+    return #a.c.rows > #b.c.rows
+  end)
+  local out = {}
+  for i, h in ipairs(hits) do
+    out[i] = h.c
+  end
+  return out
 end
 
--- Fit options for the painting `source`; with `similar_menu`, a last entry
--- opens that menu with the paintings most like this one.
-function M.fit_entries(source, similar_menu)
-  local row = find(M.read_index(), source)
-  if not row then
-    return { { Text = "Pick a painting first", Subtext = "Escape to go back" } }
-  end
-  local who = (row.artist ~= "" and row.artist or "My backgrounds") .. (row.year ~= "" and (", " .. row.year) or "")
-  local entries = {}
-  for _, def in ipairs(VARIANTS) do
-    local key, label, desc = def[1], def[2], def[3]
-    if row.plan[key] then
-      local kept = key ~= "full" and ("  ·  keeps " .. M.pct(row.plan[key].kept)) or ""
-      table.insert(entries, {
-        Text = label .. kept,
-        Subtext = desc .. "  ·  " .. row.title .. ", " .. who,
-        Value = key,
-        Actions = { activate = "wallpaper-crop --set " .. key .. " " .. M.sh(row.source) },
-        Preview = M.thumb(row, key),
-        PreviewType = "file",
-      })
-    end
-  end
-  if similar_menu and #row.near > 0 then
-    table.insert(entries, {
-      Text = "󰋩  More like this",
-      Subtext = #row.near .. " most similar paintings in the library  ·  each opens its own fit options",
-      Value = row.source,
-      SubMenu = similar_menu,
-      Preview = M.thumb(row),
-      PreviewType = "file",
-    })
-  end
-  return entries
-end
+-- ── screens ──────────────────────────────────────────────────────────────────
 
--- The paintings most similar to `source` (nearest first), each opening `fit_menu`.
-function M.similar_entries(source, fit_menu, query)
+-- Home: shortcuts, then every painting; typing searches paintings (keywords +
+-- semantic) and shows the matching collections first.
+-- menus = { details, shelf, browse, settings }.
+function M.home_entries(query, menus)
   local rows = M.read_index()
-  local row = find(rows, source)
-  if not row then
-    return { { Text = "Pick a painting first", Subtext = "Escape to go back" } }
+  local ctx = M.context()
+  local entries = {}
+  if query and query ~= "" then
+    for i, c in ipairs(search_collections(M.collections(rows), query)) do
+      if i > 4 then
+        break
+      end
+      table.insert(entries, collection_tile(c, menus.shelf, ctx))
+    end
+    for _, r in ipairs(M.search_rows(rows, query, ctx)) do
+      table.insert(entries, M.painting(r, ctx, menus.details))
+    end
+    return ranked(entries, query)
   end
+
   local by_source = {}
   for _, r in ipairs(rows) do
     by_source[r.source] = r
   end
-  local near = {}
-  for _, s in ipairs(row.near) do
-    if by_source[s] then
-      table.insert(near, by_source[s])
+  local function first_of(list)
+    for _, s in ipairs(list) do
+      if by_source[s] then
+        return by_source[s]
+      end
     end
   end
-  return M.painting_entries(near, fit_menu, query)
+  local function shortcut(text, sub, value, menu, r)
+    table.insert(entries, {
+      Text = text, Subtext = sub, Value = tagged(value), SubMenu = menu,
+      Icon = r and M.tile(r) or nil,
+      Preview = r and M.thumb(r, M.fit_of(r, ctx.fits)) or nil, PreviewType = r and "file" or nil,
+    })
+  end
+  local favs = M.read_list("favorites")
+  local recent = M.read_list("recent")
+  local current
+  for _, r in ipairs(rows) do
+    if M.is_current(r, ctx.current) then
+      current = r
+    end
+  end
+  if #favs > 0 then
+    shortcut("★  Favourites", count(#favs, "painting"), "list\tfavorites", menus.shelf, first_of(favs))
+  end
+  if #recent > 0 then
+    shortcut("󰋚  Recent", count(#recent, "painting") .. " applied lately", "list\trecent", menus.shelf, first_of(recent))
+  end
+  local cols = M.collections(rows)
+  shortcut("󰉋  Browse", count(#cols, "collection") .. "  ·  movements, artists, moods…", "browse", menus.browse,
+           cols[1] and cover(cols[1].rows, ctx))
+  shortcut("  Settings", "auto-cycle, cycle modes, library", "settings", menus.settings, current)
+  for _, r in ipairs(rows) do
+    table.insert(entries, M.painting(r, ctx, menus.details))
+  end
+  return entries
+end
+
+-- Paintings of one collection (spec "kind\tvalue"), searchable.
+function M.shelf_entries(spec, details, query)
+  local rows = M.rows_for(spec, M.read_index())
+  if not rows then
+    return {}
+  end
+  local ctx = M.context()
+  local searching = query and query ~= ""
+  if searching then
+    rows = M.search_rows(rows, query, ctx)
+  end
+  local entries = {}
+  for _, r in ipairs(rows) do
+    table.insert(entries, M.painting(r, ctx, details))
+  end
+  return searching and ranked(entries, query) or entries
+end
+
+-- Every collection, grouped by kind (movements first), searchable.
+function M.browse_entries(collection_menu, query)
+  local ctx = M.context()
+  local cols = M.collections(M.read_index())
+  local searching = query and query ~= ""
+  if searching then
+    cols = search_collections(cols, query)
+  end
+  local entries = {}
+  for _, c in ipairs(cols) do
+    table.insert(entries, collection_tile(c, collection_menu, ctx))
+  end
+  return searching and ranked(entries, query) or entries
+end
+
+-- Details of one painting: its fits (Enter applies, and remembers the fit for
+-- this painting), then the paintings most like it (Clipstral, nearest first) —
+-- the same painting tiles as everywhere, Ctrl+O re-focusing this grid on them.
+local VARIANTS = {
+  { "smart", "Smart crop", "largest 16:9 window where the eye goes" },
+  { "closer", "Closer", "85% zoom on the focal area" },
+  { "closest", "Closest", "70% zoom on the focal area" },
+  { "center", "Centered", "plain centre crop" },
+  { "full", "Full painting", "uncropped, edge-colour bars" },
+}
+
+function M.detail_entries(parent)
+  local source = M.subject(parent)
+  local rows = M.read_index()
+  local by_source, row = {}, nil
+  for _, r in ipairs(rows) do
+    by_source[r.source] = r
+    if r.source == source then
+      row = r
+    end
+  end
+  if not row then
+    return {}
+  end
+  local ctx = M.context()
+  local fit = M.fit_of(row, ctx.fits)
+  local entries = {}
+  for _, def in ipairs(VARIANTS) do
+    local key, label, desc = def[1], def[2], def[3]
+    if row.plan[key] then
+      local notes = { desc }
+      if key ~= "full" then
+        table.insert(notes, 1, "keeps " .. M.pct(row.plan[key].kept))
+        local box = row.plan[key].box
+        if box and (box[3] - box[1]) < 2560 then
+          table.insert(notes, "low-res")
+        end
+      end
+      table.insert(entries, {
+        Text = (key == fit and "✓ " or "") .. label,
+        Subtext = table.concat(notes, "  ·  "),
+        Value = key,
+        Icon = M.thumb(row, key),
+        Preview = M.thumb(row, key),
+        PreviewType = "file",
+        -- "fit", not "activate": the picker stays open to compare fits (walker config)
+        Actions = { fit = "wallpaper-crop --set " .. key .. " " .. M.sh(row.source) },
+      })
+    end
+  end
+  for _, s in ipairs(row.near) do
+    if by_source[s] then
+      table.insert(entries, M.painting(by_source[s], ctx, nil, true))
+    end
+  end
+  return entries
+end
+
+-- Settings: one row per setting showing its value and what it does right now
+-- (wallpaper-crop --cycle-status). Enter toggles in place (the picker stays
+-- open on the row); turning on a mode that changes which paintings are picked
+-- also shows one now, so its effect is visible at once. Cycle from opens its
+-- choices in `pool_menu`.
+local function cycle_status()
+  local p = io.popen("wallpaper-crop --cycle-status 2>/dev/null")
+  local out = p and p:read("*a") or ""
+  if p then
+    p:close()
+  end
+  return (out ~= "" and jsonDecode(out)) or nil
+end
+
+local function next_change()
+  local p = io.popen("systemctl --user list-timers wallpaper-cycle.timer --output=json 2>/dev/null")
+  local out = p and p:read("*a") or ""
+  if p then
+    p:close()
+  end
+  local t = out ~= "" and jsonDecode(out) or nil
+  local usec = t and t[1] and tonumber(t[1].next)
+  return usec and os.date("%H:%M", math.floor(usec / 1e6)) or nil
+end
+
+function M.settings_entries(pool_menu)
+  local st = io.popen("systemctl --user is-active wallpaper-cycle.timer 2>/dev/null")
+  local cycling = st and st:read("*l") == "active"
+  if st then
+    st:close()
+  end
+  local s = cycle_status() or M.read_cycle()
+  local now = s.now or {}
+  local favourites = s.pool ~= "all"
+  local pool_word = favourites and "favourites" or "paintings"
+  local function onoff(b) return b and "On" or "Off" end
+  local entries = {}
+  local function add(text, sub, action, extra)
+    local e = { Text = text, Subtext = sub, Actions = action and { activate = action } or nil }
+    for k, v in pairs(extra or {}) do
+      e[k] = v
+    end
+    table.insert(entries, e)
+  end
+  local at = cycling and next_change()
+  add("󰑖  Auto-cycle: " .. onoff(cycling),
+      (cycling and ("next painting at " .. (at or "the next 5-minute mark")) or "a new painting every 5 minutes")
+        .. "  ·  desktop, lock and login stay in sync",
+      cycling and "systemctl --user disable --now wallpaper-cycle.timer"
+              or "systemctl --user enable --now wallpaper-cycle.timer")
+  add("󰕲  Cycle from: " .. (favourites and "Favourites" or "Whole library"),
+      (now.pool_size and M.count(now.pool_size, "painting") .. "  ·  " or "") .. "Enter: choose",
+      nil, { Value = tagged("pool"), SubMenu = pool_menu })
+  local tod
+  if now.band then
+    tod = string.format("now %s: %s  ·  %d of %d %s fit", now.band, table.concat(now.band_moods, ", "):lower(),
+                        now.fitting, now.pool_size, pool_word)
+    if not now.time_filters then
+      tod = tod .. " (too few, so all are used)"
+    end
+  else
+    tod = "pick paintings whose light fits the hour"
+  end
+  -- on: show a fitting painting right away
+  add("󰥔  Time of day: " .. onoff(s.time_of_day), tod,
+      "wallpaper-crop --cycle time-of-day | grep -q '\"time_of_day\": true' && wallpaper-crop --random; true")
+  add("󰘖  Spread out: " .. onoff(s.spread),
+      now.held_back and string.format("skips paintings too like the last %d shown  ·  %d of %d held back now",
+                                      now.recent, now.held_back, now.pool_size)
+                    or "skip paintings too like the last 5 shown",
+      "wallpaper-crop --cycle spread")
+  add("󰏘  Theme accent: " .. onoff(s.accent), "window borders take a colour from the wallpaper (off restores the theme's)",
+      "wallpaper-crop --cycle accent")
+  add("󰒭  Next painting now", "what auto-cycle would show next, with the modes above",
+      "wallpaper-crop --random")
+  add("󰑓  Refresh library", "new paintings in ~/Pictures/wallpapers/originals are added automatically; this checks now",
+      "systemctl --user start --no-block wallpaper-crop.service")
+  return entries
+end
+
+-- Cycle from: choosing a pool also shows a painting from it.
+function M.pool_entries()
+  local mode = M.read_cycle()
+  local entries = {}
+  for _, p in ipairs({ { "favorites", "Favourites", "only paintings you starred (Ctrl+F)" },
+                       { "all", "Whole library", "every painting" } }) do
+    table.insert(entries, {
+      Text = (mode.pool == p[1] and "✓ " or "   ") .. p[2],
+      Subtext = p[3],
+      Actions = { activate = "wallpaper-crop --cycle pool=" .. p[1] .. " >/dev/null && wallpaper-crop --random" },
+    })
+  end
+  return entries
 end
 
 return M

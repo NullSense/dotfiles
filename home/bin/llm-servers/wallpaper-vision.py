@@ -50,6 +50,11 @@ embeds never pays for DeepGaze.
       → {"shape": [h, w], "dtype": "float32", "log_density": <base64 little-endian>}
       pixel_per_dva = window_width_px / screen_width_deg (MSDB rescales to fixed px/degree).
       The density is exp(log_density) normalised to sum 1 — done by the client in float64.
+  POST /v1/rank         text → nearest stored vectors (text-to-image search with Clipstral).
+      {"query": "...", "vectors": "/abs/path.npz", "top_k": 50, "template": "a painting of {}"}
+      The .npz holds `source` (N,) ids and `vector` (N, D) Clipstral embeddings (wallpaper-crop's
+      embeddings.npz); it is loaded once and reloaded when its mtime changes.
+      → {"model": ..., "results": [{"id": <source>, "score": <cosine>}, ...]} best first.
   GET  /health, /v1/models
 
 Send images losslessly (PNG): the server analyses exactly the pixels it receives, so the
@@ -204,6 +209,45 @@ def embeddings(body: dict):
         data.append({"object": "embedding", "index": i, "embedding": emb})
     return {"object": "list", "data": data, "model": CLIPSTRAL_ID,
             "usage": {"prompt_tokens": tokens, "total_tokens": tokens}}
+
+
+# ── retrieval ────────────────────────────────────────────────────────────────
+
+_STORES: dict[str, tuple[int, list[str], np.ndarray]] = {}
+
+
+def stored_vectors(path) -> tuple[list[str], np.ndarray]:
+    """(ids, unit float32 rows) of an embeddings .npz, cached until its mtime changes."""
+    if not isinstance(path, str) or not path.endswith(".npz"):
+        raise HTTPException(400, "vectors must be the path of an .npz file")
+    p = os.path.realpath(os.path.expanduser(path))
+    try:
+        mtime = os.stat(p).st_mtime_ns
+    except OSError as exc:
+        raise HTTPException(400, f"vectors: {exc}") from exc
+    hit = _STORES.get(p)
+    if hit is None or hit[0] != mtime:
+        with np.load(p) as z:
+            ids, vec = z["source"].tolist(), z["vector"].astype(np.float32)
+        vec /= np.maximum(np.linalg.norm(vec, axis=1, keepdims=True), 1e-12)
+        hit = _STORES[p] = (mtime, ids, vec)
+    return hit[1], hit[2]
+
+
+@app.post("/v1/rank")
+def rank(body: dict):
+    query = body.get("query")
+    if not isinstance(query, str) or not query.strip():
+        raise HTTPException(400, "query must be a non-empty string")
+    template = body.get("template") or "{}"
+    top_k = max(1, min(int(body.get("top_k", 50)), 1000))
+    ids, vec = stored_vectors(body.get("vectors"))
+    with CLIPSTRAL.lock:
+        q, _ = embed_texts([template.replace("{}", query.strip())])
+    q = q[0] / np.linalg.norm(q[0])
+    sims = vec @ q
+    order = np.argsort(-sims)[:top_k]
+    return {"model": CLIPSTRAL_ID, "results": [{"id": ids[i], "score": round(float(sims[i]), 4)} for i in order]}
 
 
 # ── DeepGaze MSDB ────────────────────────────────────────────────────────────

@@ -823,6 +823,7 @@ def main() -> int:
     ap.add_argument("-o", "--out", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--set", nargs=2, metavar=("VARIANT", "SOURCE"), help="apply a variant as the wallpaper")
     ap.add_argument("--fav", metavar="SOURCE", help="toggle a painting in the favorites list")
+    ap.add_argument("--notify", action="store_true", help="with --fav: confirm with a desktop notification")
     ap.add_argument("--random", nargs="?", const="all", choices=["all", "favorites"],
                     help="apply a random painting (smart crop)")
     ap.add_argument("--preview", type=Path, help="only write debug overlays here; library untouched")
@@ -830,8 +831,14 @@ def main() -> int:
     ap.add_argument("--force", action="store_true", help="reprocess unchanged sources")
     args = ap.parse_args()
     if args.fav:
-        on = remember("favorites", str(Path(args.fav).expanduser().resolve()), toggle=True)
-        print("★ added to favorites" if on else "removed from favorites")
+        source = str(Path(args.fav).expanduser().resolve())
+        on = remember("favorites", source, toggle=True)
+        msg = "★ added to favourites" if on else "Removed from favourites"
+        print(msg)
+        if args.notify:  # the picker doesn't reload on Ctrl+F (that would reset the cursor)
+            e = load_index(args.out / "index.tsv").get(source)
+            subprocess.call(["notify-send", "-a", "Wallpapers", "-t", "1800", msg,
+                             e.title if e else Path(source).stem])
         return 0
     if args.random:
         return surprise(args)

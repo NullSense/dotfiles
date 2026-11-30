@@ -21,5 +21,5 @@ function GetEntries()
       table.insert(rows, r)
     end
   end
-  return W.painting_entries(rows, "wallpaperWorksFit")
+  return W.painting_entries(rows, "wallpaperWorksFit", "wallpaperWorks")
 end

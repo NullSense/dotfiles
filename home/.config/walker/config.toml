@@ -82,17 +82,19 @@ provider = "clipboard"
 
 # Wallpaper picker (elephant menus wallpaper_*.lua): painting rows have two
 # actions, open the fit options and toggle favourite. Walker only auto-binds
-# Return for single-action items, so bind both explicitly.
+# Return for single-action items, so bind both explicitly. Favourite uses
+# after = "Nothing": any reload re-runs the query and resets the cursor to the
+# top; wallpaper-crop --fav --notify confirms with a notification instead.
 [providers.actions]
 "menus:wallpaperWorks" = [
   { action = "menus:open", label = "fit options", default = true, bind = "Return", after = "Nothing" },
-  { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
+  { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "Nothing" },
 ]
 "menus:wallpaperList" = [
   { action = "menus:open", label = "fit options", default = true, bind = "Return", after = "Nothing" },
-  { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
+  { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "Nothing" },
 ]
 "menus:omarchyBackgroundSelector" = [
   { action = "menus:open", label = "fit options", default = true, bind = "Return", after = "Nothing" },
-  { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
+  { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "Nothing" },
 ]

@@ -153,6 +153,29 @@ function M.facet(key)
   end
 end
 
+-- Walker can't restore a selection, but these menus have a fixed order and
+-- walker wraps the selection, so opening the list rotated to the item last used
+-- in it (lastMenuValue: opened, favourited or applied) puts the cursor back
+-- where you left it; Up wraps to the items before it.
+function M.rotate(entries, last)
+  if not last or last == "" then
+    return entries, false
+  end
+  for i, e in ipairs(entries) do
+    if e.Value == last then
+      local out = {}
+      for j = i, #entries do
+        table.insert(out, entries[j])
+      end
+      for j = 1, i - 1 do
+        table.insert(out, entries[j])
+      end
+      return out, true
+    end
+  end
+  return entries, false
+end
+
 function M.has(list, value)
   for _, v in ipairs(list or {}) do
     if v == value then
@@ -223,23 +246,27 @@ function M.painting_entry(r, current, favs, fit_menu)
     Preview = M.thumb(r),
     PreviewType = "file",
     SubMenu = fit_menu,
-    Actions = { favorite = "wallpaper-crop --fav " .. M.sh(r.source) },
+    Actions = { favorite = "wallpaper-crop --fav " .. M.sh(r.source) .. " --notify" },
   }
 end
 
-function M.painting_entries(rows, fit_menu)
+function M.painting_entries(rows, fit_menu, own_menu)
   local current = M.current()
   local _, favs = M.read_list("favorites")
-  local entries = {}
+  local entries, current_entry = {}, nil
   for _, r in ipairs(rows) do
     local e = M.painting_entry(r, current, favs, fit_menu)
+    table.insert(entries, e)
     if M.is_current(r, current) then
-      table.insert(entries, 1, e)
-    else
-      table.insert(entries, e)
+      current_entry = e
     end
   end
-  return entries
+  local rotated, ok = M.rotate(entries, own_menu and lastMenuValue(own_menu) or nil)
+  if ok then
+    return rotated
+  end
+  -- Nothing used in this list yet: start at the current wallpaper.
+  return M.rotate(entries, current_entry and current_entry.Value or nil)
 end
 
 -- Second step: how to fit the painting with source `source` to 16:9.

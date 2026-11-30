@@ -52,5 +52,6 @@ function GetEntries()
       PreviewType = "file",
     })
   end
-  return entries
+  -- Reopen at the value last opened in this facet (values are "<kind>\t<value>").
+  return (W.rotate(entries, lastMenuValue("wallpaperFacet")))
 end

@@ -81,5 +81,5 @@ function GetEntries()
   end
   add({ Text = "󰑓  Refresh library", Subtext = "runs automatically when paintings are added; this forces a build now",
         Actions = { activate = "systemctl --user start --no-block wallpaper-crop.service" } })
-  return entries
+  return (W.rotate(entries, lastMenuValue("wallpaperHome")))
 end

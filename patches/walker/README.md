@@ -34,6 +34,18 @@ has two bugs that make that impossible:
   re-selects it once the results arrive (the patch 0001 mechanism). The history
   is cleared when the window closes.
 
+## 0004: "ui" preview type (real widgets in the preview pane)
+
+`preview_type = "ui"`: the item's preview is JSON
+`{"template", "pictures": {id: file}, "labels": {id: text}, "colors": {id: "#rrggbb"}}`.
+Walker builds the theme's `preview_<template>.xml` (root object id `UiPreview`)
+and fills its widgets by object id: GtkPicture ← file (async), GtkLabel ← text,
+any widget ← background colour; labels and pictures left empty are hidden. The
+wallpaper picker's painting cards and collection mosaics are built this way
+(themes/wallpaper/preview_card.xml, preview_mosaic.xml) instead of pictures of
+UI. Adds `serde_json` (already in the lock as a transitive dependency): build
+without `--locked`.
+
 ## Install
 
 Installed as `~/.local/bin/walker` (ahead of `/usr/bin/walker` from walker-bin
@@ -46,7 +58,7 @@ After a walker-bin upgrade, rebuild against the new tag (or delete
     root=$(agent-clean claim --project walker --task patch)
     git clone --depth 1 --branch v<version> https://github.com/abenz1267/walker.git "$root/walker"
     for p in ~/.dotfiles/patches/walker/0*.patch; do git -C "$root/walker" apply "$p"; done
-    CARGO_TARGET_DIR="$root/target" cargo build --release --locked --manifest-path "$root/walker/Cargo.toml"
+    CARGO_TARGET_DIR="$root/target" cargo build --release --manifest-path "$root/walker/Cargo.toml"
     install -m755 "$root/target/release/walker" ~/.local/bin/walker
     systemctl --user daemon-reload && systemctl --user restart app-walker@autostart.service
     agent-clean path "$root"

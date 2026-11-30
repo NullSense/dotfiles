@@ -1,0 +1,179 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 5668ab7..09bfbb0 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2296,6 +2296,7 @@ dependencies = [
+  "protobuf-codegen",
+  "protoc-bin-vendored",
+  "serde",
++ "serde_json",
+  "wayland-backend",
+  "wayland-client",
+  "wayland-scanner",
+diff --git a/Cargo.toml b/Cargo.toml
+index 86f9d87..94d6b2b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -15,6 +15,7 @@ bitflags = "2"
+ protobuf = "3.7.2"
+ grass = "0.13.4"
+ serde = { version = "1.0.219", features = ["derive"] }
++serde_json = "1.0.149"
+ chrono = { version = "0.4", features = ["clock"] }
+ config = "0.15.14"
+ dirs = "6.0.0"
+diff --git a/src/preview/mod.rs b/src/preview/mod.rs
+index 8a9dfe0..2c4281c 100644
+--- a/src/preview/mod.rs
++++ b/src/preview/mod.rs
+@@ -58,6 +58,11 @@ impl UnifiedPreviewHandler {
+             return;
+         }
+ 
++        if item.preview_type == "ui" {
++            show_ui_preview(item, preview);
++            return;
++        }
++
+         // Get or create preview widget
+         let mut cached_preview = self.cached_preview.borrow_mut();
+         if let Some(existing) = cached_preview.as_ref()
+@@ -108,6 +113,98 @@ impl UnifiedPreviewHandler {
+     }
+ }
+ 
++/// Preview type "ui": real widgets from a theme template instead of a file.
++/// `item.preview` is JSON
++///   {"template": "<name>", "pictures": {"<id>": "<file>"}, "labels": {"<id>": "<text>"},
++///    "colors": {"<id>": "#rrggbb"}}
++/// naming the theme's preview_<name>.xml (root object id "UiPreview") and the values of its
++/// widgets by object id: GtkPicture ids get the file (loaded asynchronously), GtkLabel ids
++/// the text, any widget id a background colour. Labels and pictures the JSON leaves empty are
++/// hidden, so one template serves items with less data.
++#[derive(serde::Deserialize, Default)]
++struct UiPreview {
++    template: String,
++    #[serde(default)]
++    pictures: std::collections::HashMap<String, String>,
++    #[serde(default)]
++    labels: std::collections::HashMap<String, String>,
++    #[serde(default)]
++    colors: std::collections::HashMap<String, String>,
++}
++
++thread_local! {
++    static UI_COLORS: gtk4::CssProvider = {
++        let p = gtk4::CssProvider::new();
++        if let Some(display) = gtk4::gdk::Display::default() {
++            gtk4::style_context_add_provider_for_display(&display, &p, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
++        }
++        p
++    };
++}
++
++fn show_ui_preview(item: &Item, preview: &GtkBox) {
++    let Ok(ui) = serde_json::from_str::<UiPreview>(&item.preview) else {
++        return;
++    };
++    let Some(xml) = crate::theme::with_themes(|t| {
++        t.get(&crate::state::get_theme())
++            .and_then(|th| th.ui_previews.get(&ui.template).cloned())
++    }) else {
++        return;
++    };
++    let b = Builder::from_string(&xml);
++    let Some(root) = b.object::<gtk4::Widget>("UiPreview") else {
++        return;
++    };
++
++    for obj in b.objects() {
++        let Some(id) = obj.downcast_ref::<gtk4::Buildable>().and_then(|o| o.buildable_id()) else {
++            continue;
++        };
++        if let Some(label) = obj.downcast_ref::<Label>() {
++            match ui.labels.get(id.as_str()) {
++                Some(text) if !text.is_empty() => label.set_text(text),
++                _ => label.set_visible(false),
++            }
++        } else if let Some(picture) = obj.downcast_ref::<Picture>() {
++            match ui.pictures.get(id.as_str()) {
++                Some(file) if !file.is_empty() => {
++                    let (picture, file) = (picture.clone(), file.clone());
++                    glib::spawn_future_local(async move {
++                        if let Ok((bytes, _)) = gio::File::for_path(&file).load_contents_future().await
++                            && let Ok(texture) = gtk4::gdk::Texture::from_bytes(&Bytes::from(&bytes))
++                        {
++                            picture.set_paintable(Some(&texture));
++                        }
++                    });
++                }
++                _ => {
++                    if !ui.colors.contains_key(id.as_str()) {
++                        picture.set_visible(false);
++                    }
++                }
++            }
++        }
++    }
++
++    // Colours: one rule per widget, by widget name (= object id).
++    let mut css = String::new();
++    for (id, colour) in &ui.colors {
++        let valid = colour.len() == 7 && colour.starts_with('#') && colour[1..].chars().all(|c| c.is_ascii_hexdigit());
++        if let (true, Some(w)) = (valid, b.object::<gtk4::Widget>(id.as_str())) {
++            w.set_widget_name(&format!("ui-{id}"));
++            css.push_str(&format!("#ui-{id} {{ background-color: {colour}; }}\n"));
++        }
++    }
++    UI_COLORS.with(|p| p.load_from_string(&css));
++
++    while let Some(child) = preview.first_child() {
++        child.unparent();
++    }
++    preview.append(&root);
++    preview.set_visible(true);
++}
++
+ pub fn handle_preview(item: &Item, preview: &GtkBox, builder: &Builder) {
+     thread_local! {
+         static PREVIEW_HANDLER: std::cell::RefCell<UnifiedPreviewHandler> = std::cell::RefCell::new(UnifiedPreviewHandler::new());
+diff --git a/src/theme/mod.rs b/src/theme/mod.rs
+index a78a0f7..4330f3a 100644
+--- a/src/theme/mod.rs
++++ b/src/theme/mod.rs
+@@ -24,6 +24,8 @@ pub struct Theme {
+     pub css: Option<gio::File>,
+     pub items: HashMap<String, String>,
+     pub grid_items: HashMap<String, String>,
++    /// preview_<name>.xml templates for the "ui" preview type (see preview::show_ui_preview)
++    pub ui_previews: HashMap<String, String>,
+ }
+ 
+ impl Theme {
+@@ -36,6 +38,7 @@ impl Theme {
+             css: None,
+             items: HashMap::new(),
+             grid_items: HashMap::new(),
++            ui_previews: HashMap::new(),
+         };
+ 
+         for (k, v) in PROVIDERS.get().unwrap() {
+@@ -230,6 +233,18 @@ fn setup_theme_from_path(path: PathBuf, files: &Vec<String>) -> Option<Theme> {
+         }
+     }
+ 
++    // Templates for the "ui" preview type: preview_<name>.xml in the theme dir.
++    if let Ok(entries) = fs::read_dir(&pc) {
++        for entry in entries.flatten() {
++            let name = entry.file_name().to_string_lossy().to_string();
++            if let Some(key) = name.strip_prefix("preview_").and_then(|n| n.strip_suffix(".xml"))
++                && let Ok(s) = fs::read_to_string(entry.path())
++            {
++                theme.ui_previews.insert(key.to_string(), s);
++            }
++        }
++    }
++
+     Some(theme)
+ }
+ 

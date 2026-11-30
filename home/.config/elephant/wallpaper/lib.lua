@@ -17,10 +17,12 @@
 --                   │    → wallpaperCollection ─→ wallpaperCollectionDetails
 --                   └─ Settings → wallpaperSettings → wallpaperChoice (cycle pool, interval)
 --
--- Previews (the big pane, all built by wallpaper-crop): a painting shows its card
--- (main painting, its 4 most similar labelled, caption with metadata and
--- palette); a collection or kind shows a mosaic of its most typical paintings;
--- a fit shows that crop itself. The list on the left is one column of tiles.
+-- Previews (the big pane) are real GTK widgets (walker "ui" previews, templates
+-- preview_card.xml / preview_mosaic.xml in the walker theme), filled from here: a
+-- painting shows its card (main painting, its 4 most similar labelled, caption
+-- with metadata and palette swatches); a collection, kind or list shows a mosaic
+-- of its most typical paintings; a fit shows that crop itself. The list on the
+-- left is one column of rows.
 --   omarchyBackgroundSelector (omarchy's Style → Background) = the home grid
 --                   + theme backgrounds; details in omarchyBackgroundDetails
 --
@@ -164,15 +166,6 @@ function M.tile(row)
     return p
   end
   return M.thumb(row)
-end
-
--- The painting's card (see Previews), or its fit's plain preview until built.
-function M.card(row, fits)
-  local p = M.lib .. "/.thumbs/" .. row.stem .. "/card.jpg"
-  if M.exists(p) then
-    return p
-  end
-  return M.thumb(row, fits and M.fit_of(row, fits) or nil)
 end
 
 -- Era bucket from the year text ("c. 1876–1877" → "1850–1899").
@@ -350,10 +343,27 @@ function M.fit_of(row, fits)
   return "smart"
 end
 
--- Everything a painting tile needs besides its row, read once per GetEntries.
-function M.context()
+-- collections.json from wallpaper-crop: { kinds = [...], swatches = { source = { "#rrggbb" ×5 } } }.
+function M.read_gallery()
+  local fh = io.open(M.lib .. "/collections.json", "r")
+  if not fh then
+    return { kinds = {}, swatches = {} }
+  end
+  local d = jsonDecode(fh:read("*a") or "") or {}
+  fh:close()
+  return { kinds = d.kinds or {}, swatches = d.swatches or {} }
+end
+
+-- Everything tiles and previews need, read once per GetEntries.
+function M.context(rows)
   local _, favs = M.read_list("favorites")
-  return { current = M.current(), favs = favs, fits = M.read_fits() }
+  rows = rows or M.read_index()
+  local by_source = {}
+  for _, r in ipairs(rows) do
+    by_source[r.source] = r
+  end
+  return { current = M.current(), favs = favs, fits = M.read_fits(), rows = rows, by_source = by_source,
+           gallery = M.read_gallery() }
 end
 
 -- ── submenu values ───────────────────────────────────────────────────────────
@@ -496,6 +506,158 @@ local function count(n, word)
 end
 M.count = count
 
+-- ── previews ─────────────────────────────────────────────────────────────────
+-- Real widgets, not pictures of them: walker's "ui" preview type (patch 0004)
+-- builds the theme's preview_<template>.xml and fills its widgets by id from this
+-- JSON: pictures (files), labels (text; empty = hidden), colors (backgrounds).
+local function ui(template, pictures, labels, colors)
+  local t = { template = template, pictures = pictures, labels = labels }
+  if next(colors) then -- an empty Lua table encodes as [], not {}
+    t.colors = colors
+  end
+  return jsonEncode(t), "ui"
+end
+
+local function swatches(hexes, labels, colors)
+  for i, h in ipairs(hexes or {}) do
+    if i > 5 then
+      break
+    end
+    colors["Swatch" .. i] = h
+    labels["Swatch" .. i .. "Hex"] = h
+  end
+end
+
+local function who(r)
+  return table.concat(push({}, r.artist ~= "" and r.artist or "My backgrounds", r.year), " · ")
+end
+
+-- A painting (preview_card.xml): its smart crop, its 4 most similar paintings
+-- with title and artist, the caption and its palette. Until a build has made
+-- main.jpg, the plain preview of its fit.
+function M.card(r, ctx)
+  local main = M.lib .. "/.thumbs/" .. r.stem .. "/main.jpg"
+  if not M.exists(main) then
+    return M.thumb(r, M.fit_of(r, ctx.fits)), "file"
+  end
+  local pics, colors = { Main = main }, {}
+  local subject, mood = r.tag.subject or {}, r.tag.mood or {}
+  local labels = {
+    Title = r.title,
+    Meta = table.concat(push({}, r.artist ~= "" and r.artist or "My backgrounds", r.year, r.movements[1]), "  ·  "),
+    Tags = table.concat(push({}, subject[1], subject[2], mood[1], mood[2]), "   "):upper(),
+    Info = table.concat(push({}, r.info.museum, r.src_w .. "×" .. r.src_h .. " px",
+                             r.pixels ~= "" and "AI-enhanced copy" or nil), "  ·  "),
+  }
+  local i = 0
+  for _, s in ipairs(r.near) do
+    local n = ctx.by_source[s]
+    if n then
+      i = i + 1
+      pics["Near" .. i] = M.tile(n)
+      labels["Near" .. i .. "Title"] = n.title
+      labels["Near" .. i .. "Sub"] = who(n)
+      if i == 4 then
+        break
+      end
+    end
+  end
+  swatches(ctx.gallery.swatches[r.source], labels, colors)
+  return ui("card", pics, labels, colors)
+end
+
+-- A group (preview_mosaic.xml): 12 tiles { picture, title, subtitle } over a
+-- caption { title, meta, tags, info } and a palette.
+function M.mosaic(tiles, cap, hexes)
+  local pics, colors = {}, {}
+  local labels = { Title = cap.title, Meta = cap.meta or "", Info = cap.info or "",
+                   Tags = table.concat(cap.tags or {}, "   "):upper() }
+  for i, t in ipairs(tiles) do
+    if i > 12 then
+      break
+    end
+    pics["Tile" .. i] = t[1]
+    labels["Tile" .. i .. "Title"] = t[2]
+    labels["Tile" .. i .. "Sub"] = t[3]
+  end
+  swatches(hexes, labels, colors)
+  return ui("mosaic", pics, labels, colors)
+end
+
+-- Tiles and a palette (the leading colour of the first 5) for paintings by source.
+local function painting_tiles(sources, ctx)
+  local tiles, hexes = {}, {}
+  for _, s in ipairs(sources or {}) do
+    local r = ctx.by_source[s]
+    if r then
+      table.insert(tiles, { M.tile(r), r.title, who(r) })
+      local sw = ctx.gallery.swatches[s]
+      if #hexes < 5 and sw and sw[1] then
+        table.insert(hexes, sw[1])
+      end
+      if #tiles == 12 then
+        break
+      end
+    end
+  end
+  return tiles, hexes
+end
+
+function M.collection_preview(c, ctx)
+  local tiles, hexes = painting_tiles(c.members, ctx)
+  return M.mosaic(tiles, {
+    title = c.name,
+    meta = table.concat(push({}, c.label, count(c.count, "painting"), c.span), "  ·  "),
+    tags = c.tags,
+    info = c.kind ~= "artist" and table.concat(c.artists or {}, " · ") or "",
+  }, hexes)
+end
+
+function M.list_preview(title, meta, sources, ctx)
+  local tiles, hexes = painting_tiles(sources, ctx)
+  return M.mosaic(tiles, { title = title, meta = meta }, hexes)
+end
+
+-- A kind (Artists, Movements…): its 12 biggest collections.
+function M.kind_preview(k, ctx)
+  local tiles, hexes, more = {}, {}, {}
+  for i, c in ipairs(k.collections or {}) do
+    local r = ctx.by_source[c.members[1]]
+    if i <= 12 and r then
+      table.insert(tiles, { M.tile(r), c.value, count(c.count, "painting") })
+      local sw = ctx.gallery.swatches[r.source]
+      if #hexes < 5 and sw and sw[1] then
+        table.insert(hexes, sw[1])
+      end
+    elseif i > 12 and #more < 3 then
+      table.insert(more, c.value)
+    end
+  end
+  local n = #(k.collections or {})
+  return M.mosaic(tiles, { title = k.label,
+                           meta = count(n, "collection") .. "  ·  " .. count(k.paintings or 0, "painting"),
+                           info = #more > 0 and ("more: " .. table.concat(more, ", ") .. (n > 15 and "…" or "")) or "" },
+                  hexes)
+end
+
+-- Every kind at once (the Browse shortcut).
+function M.kinds_preview(kinds, ctx)
+  local tiles, hexes, total = {}, {}, 0
+  for _, k in ipairs(kinds) do
+    local c = (k.collections or {})[1]
+    local r = c and ctx.by_source[c.members[1]]
+    total = total + #(k.collections or {})
+    if r then
+      table.insert(tiles, { M.tile(r), k.label, count(#k.collections, "collection") })
+      local sw = ctx.gallery.swatches[r.source]
+      if #hexes < 5 and sw and sw[1] then
+        table.insert(hexes, sw[1])
+      end
+    end
+  end
+  return M.mosaic(tiles, { title = "Browse", meta = count(total, "collection") .. " in " .. count(#kinds, "kind") }, hexes)
+end
+
 -- A painting tile. `details` = submenu for Ctrl+O; `focus` = true in a details
 -- menu, where Ctrl+O re-focuses that menu on the painting instead.
 function M.painting(r, ctx, details, focus)
@@ -505,13 +667,12 @@ function M.painting(r, ctx, details, focus)
     Subtext = table.concat(push({}, r.artist ~= "" and r.artist or "My backgrounds", r.year), "  ·  "),
     Value = tagged(r.source),
     Icon = M.tile(r),
-    Preview = M.card(r, ctx.fits),
-    PreviewType = "file",
     Actions = {
       activate = "wallpaper-crop --set auto " .. M.sh(r.source),
       favorite = "wallpaper-crop --fav " .. M.sh(r.source),
     },
   }
+  e.Preview, e.PreviewType = M.card(r, ctx)
   if focus then
     e.Actions.details = "lua:Focus"
   elseif details then
@@ -522,30 +683,20 @@ end
 
 -- Collections come from wallpaper-crop (collections.json): per kind (movement,
 -- artist, subject, mood, genre, palette, era) every value with 2+ paintings,
--- biggest first, members most typical first, plus mosaic previews.
+-- biggest first, members most typical first, with span, tags and artists.
 function M.read_kinds()
-  local fh = io.open(M.lib .. "/collections.json", "r")
-  if not fh then
-    return {}
-  end
-  local d = jsonDecode(fh:read("*a") or "") or {}
-  fh:close()
-  return d.kinds or {}
+  return M.read_gallery().kinds
 end
 
-local function preview_file(rel)
-  local p = rel and (M.lib .. "/" .. rel)
-  return (p and M.exists(p)) and p or nil
-end
-
--- Flat list of every collection: { spec, name, label (kind, singular), count,
--- members, mosaic }.
+-- Flat list of every collection: { spec, name, label (kind, singular), kind,
+-- count, members, span, tags, artists }.
 function M.collections(kinds)
   local out = {}
   for _, k in ipairs(kinds or M.read_kinds()) do
     for _, c in ipairs(k.collections or {}) do
-      table.insert(out, { spec = k.key .. "\t" .. c.value, name = c.value, label = k.singular,
-                          count = c.count, members = c.members, mosaic = c.mosaic, kind = k.key })
+      table.insert(out, { spec = k.key .. "\t" .. c.value, name = c.value, label = k.singular, kind = k.key,
+                          count = c.count, members = c.members, span = c.span, tags = c.tags,
+                          artists = c.artists })
     end
   end
   return out
@@ -581,26 +732,18 @@ function M.rows_for(spec, rows)
   return out
 end
 
-local function by_source_of(rows)
-  local t = {}
-  for _, r in ipairs(rows) do
-    t[r.source] = r
-  end
-  return t
-end
-
 -- A collection tile: its most typical painting as the tile, its mosaic as preview.
-local function collection_tile(c, menu, ctx, by_source)
-  local r = c.members and by_source[c.members[1]]
-  return {
+local function collection_tile(c, menu, ctx)
+  local r = c.members and ctx.by_source[c.members[1]]
+  local e = {
     Text = c.name,
     Subtext = c.label .. "  ·  " .. count(c.count, "painting"),
     Value = tagged(c.spec),
     SubMenu = menu,
     Icon = r and M.tile(r) or nil,
-    Preview = preview_file(c.mosaic) or (r and M.card(r, ctx.fits)) or nil,
-    PreviewType = "file",
   }
+  e.Preview, e.PreviewType = M.collection_preview(c, ctx)
+  return e
 end
 
 -- Collections matching every query word (name strongly, kind weakly), best first.
@@ -648,15 +791,14 @@ end
 -- menus = { details, shelf, browse, settings }.
 function M.home_entries(query, menus)
   local rows = M.read_index()
-  local ctx = M.context()
+  local ctx = M.context(rows)
   local entries = {}
   if query and query ~= "" then
-    local by_source = by_source_of(rows)
-    for i, c in ipairs(search_collections(M.collections(), query)) do
+    for i, c in ipairs(search_collections(M.collections(ctx.gallery.kinds), query)) do
       if i > 4 then
         break
       end
-      table.insert(entries, collection_tile(c, menus.shelf, ctx, by_source))
+      table.insert(entries, collection_tile(c, menus.shelf, ctx))
     end
     for _, r in ipairs(M.search_rows(rows, query, ctx)) do
       table.insert(entries, M.painting(r, ctx, menus.details))
@@ -664,10 +806,7 @@ function M.home_entries(query, menus)
     return ranked(entries, query)
   end
 
-  local by_source = {}
-  for _, r in ipairs(rows) do
-    by_source[r.source] = r
-  end
+  local by_source = ctx.by_source
   local function first_of(list)
     for _, s in ipairs(list) do
       if by_source[s] then
@@ -675,12 +814,14 @@ function M.home_entries(query, menus)
       end
     end
   end
-  local function shortcut(text, sub, value, menu, r, preview)
-    table.insert(entries, {
-      Text = text, Subtext = sub, Value = tagged(value), SubMenu = menu,
-      Icon = r and M.tile(r) or nil,
-      Preview = preview or (r and M.card(r, ctx.fits)) or nil, PreviewType = "file",
-    })
+  local function shortcut(text, sub, value, menu, r, preview, preview_type)
+    local e = { Text = text, Subtext = sub, Value = tagged(value), SubMenu = menu, Icon = r and M.tile(r) or nil }
+    if preview then
+      e.Preview, e.PreviewType = preview, preview_type
+    elseif r then
+      e.Preview, e.PreviewType = M.card(r, ctx)
+    end
+    table.insert(entries, e)
   end
   local favs = M.read_list("favorites")
   local recent = M.read_list("recent")
@@ -691,15 +832,17 @@ function M.home_entries(query, menus)
     end
   end
   if #favs > 0 then
-    shortcut("★  Favourites", count(#favs, "painting"), "list\tfavorites", menus.shelf, first_of(favs))
+    shortcut("★  Favourites", count(#favs, "painting"), "list\tfavorites", menus.shelf, first_of(favs),
+             M.list_preview("Favourites", count(#favs, "painting") .. "  ·  Ctrl+F on any painting", favs, ctx))
   end
   if #recent > 0 then
-    shortcut("󰋚  Recent", count(#recent, "painting") .. " applied lately", "list\trecent", menus.shelf, first_of(recent))
+    shortcut("󰋚  Recent", count(#recent, "painting") .. " applied lately", "list\trecent", menus.shelf,
+             first_of(recent), M.list_preview("Recent", "applied lately, newest first", recent, ctx))
   end
-  local kinds = M.read_kinds()
+  local kinds = ctx.gallery.kinds
   local cols = M.collections(kinds)
   shortcut("󰉋  Browse", count(#cols, "collection") .. "  ·  movements, artists, subjects, moods…", "browse",
-           menus.browse, cols[1] and by_source[cols[1].members[1]], kinds[1] and preview_file(kinds[1].mosaic))
+           menus.browse, cols[1] and by_source[cols[1].members[1]], M.kinds_preview(kinds, ctx))
   shortcut("  Settings", "auto-cycle, cycle modes, library", "settings", menus.settings, current)
   for _, r in ipairs(rows) do
     table.insert(entries, M.painting(r, ctx, menus.details))
@@ -709,11 +852,11 @@ end
 
 -- Paintings of one collection (spec "kind\tvalue"), searchable.
 function M.shelf_entries(spec, details, query)
-  local rows = M.rows_for(spec, M.read_index())
+  local ctx = M.context()
+  local rows = M.rows_for(spec, ctx.rows)
   if not rows then
     return {}
   end
-  local ctx = M.context()
   local searching = query and query ~= ""
   if searching then
     rows = M.search_rows(rows, query, ctx)
@@ -730,13 +873,12 @@ end
 -- open `collection_menu`.
 function M.browse_entries(facet_menu, collection_menu, query)
   local ctx = M.context()
-  local rows = M.read_index()
-  local by_source = by_source_of(rows)
-  local kinds = M.read_kinds()
+  local by_source = ctx.by_source
+  local kinds = ctx.gallery.kinds
   local entries = {}
   if query and query ~= "" then
     for _, c in ipairs(search_collections(M.collections(kinds), query)) do
-      table.insert(entries, collection_tile(c, collection_menu, ctx, by_source))
+      table.insert(entries, collection_tile(c, collection_menu, ctx))
     end
     return ranked(entries, query)
   end
@@ -747,15 +889,15 @@ function M.browse_entries(facet_menu, collection_menu, query)
       names[i] = cols[i].value
     end
     local r = cols[1] and by_source[cols[1].members[1]]
-    table.insert(entries, {
+    local e = {
       Text = k.label,
       Subtext = count(#cols, "collection") .. "  ·  " .. table.concat(names, ", ") .. (#cols > 3 and "…" or ""),
       Value = tagged(k.key),
       SubMenu = facet_menu,
       Icon = r and M.tile(r) or nil,
-      Preview = preview_file(k.mosaic) or (r and M.card(r, ctx.fits)) or nil,
-      PreviewType = "file",
-    })
+    }
+    e.Preview, e.PreviewType = M.kind_preview(k, ctx)
+    table.insert(entries, e)
   end
   return entries
 end
@@ -765,9 +907,8 @@ end
 function M.facet_entries(kind_value, collection_menu, query)
   local kind = (kind_value or ""):match("^([^\t]*)")
   local ctx = M.context()
-  local by_source = by_source_of(M.read_index())
   local cols = {}
-  for _, c in ipairs(M.collections()) do
+  for _, c in ipairs(M.collections(ctx.gallery.kinds)) do
     if c.kind == kind then
       table.insert(cols, c)
     end
@@ -778,7 +919,7 @@ function M.facet_entries(kind_value, collection_menu, query)
   end
   local entries = {}
   for _, c in ipairs(cols) do
-    table.insert(entries, collection_tile(c, collection_menu, ctx, by_source))
+    table.insert(entries, collection_tile(c, collection_menu, ctx))
   end
   return searching and ranked(entries, query) or entries
 end
@@ -807,7 +948,7 @@ function M.detail_entries(parent)
   if not row then
     return {}
   end
-  local ctx = M.context()
+  local ctx = M.context(rows)
   local fit = M.fit_of(row, ctx.fits)
   local entries = {}
   for _, def in ipairs(VARIANTS) do

@@ -68,6 +68,13 @@ confirm it's free; also scan `hyprctl binds` live. If taken, don't clobber — p
 and tell the user. Hyprland binds: `~/.config/hypr/bindings.conf`.
 Taken (non-exhaustive): SUPER+ALT+ C=Capture · D=Dictation · V=Voice menu · R=Recording · G=Grab.
 
+## UI: real components, never pictures of UI
+Build interface elements (text, labels, metadata, tags, colour swatches, grids, cards, menus)
+from the toolkit's real widgets: GTK widgets/templates, DOM, QML, terminal UI. Never bake them
+into a pre-rendered image (Pillow/ImageMagick compositing) and show that image as the UI. Images
+are for picture content only (photos, paintings, thumbnails). If the host can't show a widget,
+extend the host (template, patch, plugin) rather than faking it with a bitmap.
+
 ## Testing
 Fix a bug → write a regression test immediately (TDD preferred).
 

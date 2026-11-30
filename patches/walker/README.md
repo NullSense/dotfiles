@@ -1,10 +1,29 @@
-# walker: keep the selection across AsyncReload
+# walker patches (wallpaper picker)
+
+Applied in order on top of the walker release tag.
+
+## 0001: keep the selection across AsyncReload
 
 `after = "AsyncReload"` re-runs the query, which replaces every list item and
 resets the selection to the top: toggling a favourite in the wallpaper picker
 (Ctrl+F) jumped the cursor away from the painting. The patch remembers the
 selected position when the reload starts and restores it once the reloaded
 results have arrived (`src/data.rs`).
+
+## 0002: per-provider grid items
+
+The wallpaper picker shows paintings as a grid of image tiles
+(`[columns] "menus:wallpaperList" = 2` plus a tile template). Upstream v2.17.2
+has two bugs that make that impossible:
+
+- `setup_themes` only reads `item_<provider>.xml` from a theme, never
+  `item_<provider>_grid.xml`, and the `_grid.xml` branch would have kept
+  `_grid` in the provider key. Grid items always used the default list row.
+- `handle_grid_setting` only acts for providers listed in `[columns]`, so
+  after a grid menu every later menu (the picker's facet lists) stayed a grid.
+  A provider without its own entry now gets the layout's column count back.
+
+## Install
 
 Installed as `~/.local/bin/walker` (ahead of `/usr/bin/walker` from walker-bin
 in PATH); `~/.config/autostart/walker.desktop` runs that binary for the
@@ -15,7 +34,7 @@ After a walker-bin upgrade, rebuild against the new tag (or delete
 
     root=$(agent-clean claim --project walker --task patch)
     git clone --depth 1 --branch v<version> https://github.com/abenz1267/walker.git "$root/walker"
-    git -C "$root/walker" apply ~/.dotfiles/patches/walker/0001-keep-selection-on-async-reload.patch
+    for p in ~/.dotfiles/patches/walker/0*.patch; do git -C "$root/walker" apply "$p"; done
     CARGO_TARGET_DIR="$root/target" cargo build --release --locked --manifest-path "$root/walker/Cargo.toml"
     install -m755 "$root/target/release/walker" ~/.local/bin/walker
     systemctl --user daemon-reload && systemctl --user restart app-walker@autostart.service

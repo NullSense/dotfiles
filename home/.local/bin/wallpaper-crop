@@ -29,7 +29,7 @@ Library (OUT defaults to ~/Pictures/wallpapers):
   OUT/.screens/<W>x<H>/<same path>        the same wallpaper rendered for every other detected
                                           monitor size (hyprctl monitors), from the source
   OUT/.thumbs/crops/…/<variant>.jpg       2560x1440 previews for the wallpaper picker
-  OUT/.thumbs/crops/…/card.jpg            gallery card: smart crop, 4 nearest paintings, caption
+  OUT/.thumbs/crops/…/tile.jpg            640x360 smart-crop tile for the picker's painting grids
   OUT/index.tsv                           metadata, crop boxes and the 12 most similar paintings
   OUT/embeddings.npz                      Clipstral image embedding per painting (see Embeddings)
 Every final image is one Lanczos step in linear light from the source window
@@ -58,7 +58,6 @@ http://127.0.0.1:9292).
 from __future__ import annotations
 
 import argparse
-import functools
 import json
 import os
 import re
@@ -110,13 +109,10 @@ VARIANTS = [*ZOOMS, "center", "full"]
 # so every preview (smart crop included) is its own 1440p render.
 THUMB = (2560, 1440)
 THUMB_QUALITY = 90
-# Gallery card (a painting's preview in painting lists): the smart crop at
-# CARD_MAIN top-left, the 4 nearest paintings as CARD_TILE tiles down the right,
-# a caption band below. Both parts are kept as files so a card can be re-composed
-# (neighbours changed) without decoding the source again.
-CARD_MAIN = (1920, 1080)
-CARD_TILE = (640, 360)
-CARD_VERSION = "card-1"
+# Grid tile: a painting in the picker's painting grids (walker loads it as the
+# entry's icon, about 230x130 pt in its 2-column grid: 640 px covers 2x).
+TILE = (640, 360)
+TILE_QUALITY = 95
 NEIGHBOURS = 12
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
 
@@ -577,15 +573,14 @@ def plan_variants(src: Image.Image, sal: Saliency) -> tuple[dict, np.ndarray | N
 
 
 # ── rendering ─────────────────────────────────────────────────────────────────
-# Every final image (wallpapers, per-monitor screens, variants, previews, card
-# parts) comes from `render`: ONE Lanczos step from the window in the source
+# Every final image (wallpapers, per-monitor screens, variants, previews, grid
+# tiles) comes from `render`: ONE Lanczos step from the window in the source
 # straight to the target size, in linear light (sRGB → linear float per channel,
 # Pillow mode "F" LANCZOS, back to sRGB). Measured 2026-11-30 against Lanczos in
 # sRGB, vips and ImageMagick EWA: the most detail without halos or the darkened
 # fine detail of gamma-space filtering. Never resize an already-resized image.
 RENDER_VERSION = "linear-lanczos-1"  # a change re-renders every generated image once
 WALL_QUALITY = 97                    # wallpapers: JPEG q97, 4:4:4
-PART_QUALITY = 95                    # card parts (composed again into cards)
 # Source pixels converted to float per strip (x3 channels x 4 bytes): bounds
 # memory on gigapixel scans; results are identical to one full-frame pass.
 STRIP_PIXELS = 48_000_000
@@ -692,7 +687,7 @@ class Output:
     size: tuple[int, int]
     quality: int = WALL_QUALITY
     subsampling: int = 0      # 0 = 4:4:4, 2 = 4:2:0
-    upscale: bool = False     # only card parts, which have fixed tile sizes
+    upscale: bool = False     # only grid tiles, which have a fixed size
 
 
 def load_source(e: "Entry") -> Image.Image:
@@ -780,11 +775,10 @@ def wall_outputs(out: Path, e: "Entry", variant: str, base: tuple[int, int],
 
 
 def preview_outputs(out: Path, e: "Entry") -> list[Output]:
-    """Picker previews (every variant, smart included) and the gallery card's parts."""
+    """Picker previews (every variant, smart included) and the grid tile."""
     tdir = stem_dir(out, ".thumbs", e.path)
     outs = [Output(tdir / f"{v}.jpg", v, THUMB, THUMB_QUALITY, 2) for v in e.boxes()]
-    outs.append(Output(tdir / "main.jpg", "smart", CARD_MAIN, PART_QUALITY, 0, True))
-    outs.append(Output(tdir / "tile.jpg", "smart", CARD_TILE, PART_QUALITY, 0, True))
+    outs.append(Output(tdir / "tile.jpg", "smart", TILE, TILE_QUALITY, 0, True))
     return outs
 
 
@@ -893,7 +887,7 @@ def stem_dir(out: Path, kind: str, rel: str) -> Path:
 
 def purge_outputs(out: Path, rel: str) -> None:
     """Remove a painting's generated files except its base crop (previews,
-    variants, card parts and every per-monitor render)."""
+    variants, grid tiles and every per-monitor render)."""
     for kind in (".thumbs", ".variants"):
         shutil.rmtree(stem_dir(out, kind, rel), ignore_errors=True)
     screens = out / SCREENS
@@ -906,7 +900,7 @@ def purge_outputs(out: Path, rel: str) -> None:
 def ensure_outputs(out: Path, index: dict[str, "Entry"], base: tuple[int, int],
                    sizes: list[tuple[int, int]], fresh: set[str] = frozenset()) -> int:
     """Render every painting's missing outputs (base crop, per-monitor screens,
-    previews, card parts) from its source, one decode per painting. When the
+    previews, grid tiles) from its source, one decode per painting. When the
     render recipe changes (RENDER_VERSION, preview size/quality) everything is
     re-rendered once, existing variants included; progress survives an
     interrupted build. `fresh` = sources just rendered by this build."""
@@ -981,16 +975,7 @@ def update_neighbours(out: Path, index: dict[str, "Entry"]) -> int:
     return n
 
 
-# ── gallery cards ─────────────────────────────────────────────────────────────
-# A painting's preview in painting lists (2560x1440 = the picker's preview pane):
-#   ┌──────────────────────────────┬──────┐
-#   │ smart crop 1920x1080         │ near │ 4 nearest paintings, 640x360 each,
-#   │                              │ near │ tiny artist label
-#   │                              │ near │
-#   ├──────────────────────────────┤ near │
-#   │ title / artist · year · movement / tags      ■■■■■ palette │
-#   └──────────────────────────────┴──────┘
-# Composed from the main.jpg/tile.jpg parts, so new neighbours only re-compose.
+# ── theme colours (accent mode) ────────────────────────────────────────────────
 
 THEME_COLOURS = HOME / ".config/omarchy/current/theme/colors.toml"
 
@@ -1006,18 +991,6 @@ def theme_colours() -> dict[str, tuple[int, int, int]]:
     return {k: tuple(int(v[i:i + 2], 16) for i in (1, 3, 5)) for k, v in cols.items()}
 
 
-@functools.lru_cache(maxsize=None)
-def font(pattern: str, size: int):
-    """A system font by fontconfig pattern (Pillow's default font if none)."""
-    from PIL import ImageFont
-    try:
-        r = subprocess.run(["fc-match", "-f", "%{file}\t%{index}", pattern], capture_output=True, text=True, timeout=5)
-        path, _, idx = r.stdout.partition("\t")
-        return ImageFont.truetype(path, size, index=int(idx or 0))
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return ImageFont.load_default(size)
-
-
 def dominant_colours(img: Image.Image, n: int = 5) -> list[tuple[tuple[int, int, int], float]]:
     """Up to n distinct dominant colours with their share of the image, most common first."""
     small = img.convert("RGB").resize((160, 90), Image.Resampling.BOX)  # analysis only
@@ -1031,114 +1004,6 @@ def dominant_colours(img: Image.Image, n: int = 5) -> list[tuple[tuple[int, int,
         if all(sum((a - b) ** 2 for a, b in zip(rgb, o)) > 28 ** 2 for o, _ in out):
             out.append((rgb, c / total))
     return out[:n]
-
-
-def mix(a, b, t: float) -> tuple[int, int, int]:
-    return tuple(round(x * (1 - t) + y * t) for x, y in zip(a, b))
-
-
-def fit_text(draw, text: str, fnt, width: int) -> str:
-    if draw.textlength(text, font=fnt) <= width:
-        return text
-    while text and draw.textlength(text + "…", font=fnt) > width:
-        text = text[:-1]
-    return text.rstrip() + "…"
-
-
-def card_tags(e: "Entry") -> list[str]:
-    t = json.loads(e.tags) if e.tags else {}
-    return [*(t.get("subject") or [])[:2], *(t.get("mood") or [])[:2]]
-
-
-def compose_card(out: Path, e: "Entry", near: list["Entry"], colours: dict) -> Image.Image:
-    from PIL import ImageDraw
-    bg, fg, accent = colours["background"], colours["foreground"], colours["accent"]
-    W, H = THUMB
-    mw, mh = CARD_MAIN
-    tw, th = CARD_TILE
-    card = Image.new("RGB", (W, H), bg)
-    main = Image.open(stem_dir(out, ".thumbs", e.path) / "main.jpg").convert("RGB")
-    card.paste(main, (0, 0))
-    d = ImageDraw.Draw(card, "RGBA")
-    label = font("IBM Plex Sans:medium", 22)
-    for i in range(4):
-        x, y = mw, i * th
-        if i < len(near):
-            tile = stem_dir(out, ".thumbs", near[i].path) / "tile.jpg"
-            if tile.exists():
-                card.paste(Image.open(tile).convert("RGB"), (x, y))
-            # legibility: darken the tile's bottom edge behind the label
-            for k in range(64):
-                d.line([(x, y + th - 64 + k), (x + tw, y + th - 64 + k)], fill=(*bg, int(200 * k / 63)))
-            d.text((x + 20, y + th - 16), fit_text(d, near[i].artist or "My backgrounds", label, tw - 40),
-                   font=label, fill=fg, anchor="ls")
-    # gutters: column and between tiles
-    d.rectangle((mw, 0, mw + 3, H), fill=bg)
-    for i in range(1, 4):
-        d.rectangle((mw, i * th - 2, W, i * th + 1), fill=bg)
-
-    # caption band
-    y0, pad = mh, 56
-    swatch, gap = 84, 18
-    sw_x = mw - pad - 5 * swatch - 4 * gap
-    text_w = sw_x - pad - 48
-    title_font = next(f for f in (font("IBM Plex Sans:semibold", sz) for sz in (66, 58, 50))
-                      if d.textlength(e.title, font=f) <= text_w or f.size == 50)
-    d.text((pad, y0 + 112), fit_text(d, e.title, title_font, text_w), font=title_font, fill=fg, anchor="ls")
-    mv = json.loads(e.movement) if e.movement else []
-    meta = "  ·  ".join(x for x in (e.artist or "My backgrounds", e.year, *(mv[:1])) if x)
-    d.text((pad, y0 + 182), fit_text(d, meta, font("IBM Plex Sans", 34), text_w),
-           font=font("IBM Plex Sans", 34), fill=mix(fg, bg, 0.3), anchor="ls")
-    tags = "   ".join(t.upper() for t in card_tags(e))
-    mono = font("IBM Plex Mono:medium", 25)
-    d.text((pad, y0 + 250), fit_text(d, tags, mono, text_w), font=mono, fill=accent, anchor="ls")
-    hexes = font("IBM Plex Mono", 18)
-    sy = y0 + (H - mh - swatch) // 2 - 14
-    for i, (rgb, _) in enumerate(dominant_colours(main, 5)):
-        x = sw_x + i * (swatch + gap)
-        d.rectangle((x, sy, x + swatch - 1, sy + swatch - 1), fill=rgb, outline=mix(bg, fg, 0.18), width=2)
-        d.text((x + swatch // 2, sy + swatch + 30), "#%02x%02x%02x" % rgb, font=hexes,
-               fill=mix(fg, bg, 0.45), anchor="ms")
-    d.rectangle((0, mh, mw - 1, mh + 1), fill=mix(bg, fg, 0.12))
-    return card
-
-
-def ensure_cards(out: Path, index: dict[str, "Entry"]) -> int:
-    """(Re)compose cards whose painting, neighbours, parts or theme changed."""
-    import hashlib
-    sig_path = out / ".thumbs" / ".cards.json"
-    try:
-        sigs = json.loads(sig_path.read_text())
-    except (OSError, ValueError):
-        sigs = {}
-    colours = theme_colours()
-    mtime = lambda f: f.stat().st_mtime_ns if f.exists() else 0
-    jobs = []
-    for e in index.values():
-        tdir = stem_dir(out, ".thumbs", e.path)
-        if not (tdir / "main.jpg").exists():
-            continue
-        near = [index[s] for s in json.loads(e.similar or "[]") if s in index][:4]
-        parts = [(str(stem_dir(out, ".thumbs", n.path) / "tile.jpg"), n.artist) for n in near]
-        sig = hashlib.sha1(json.dumps([
-            CARD_VERSION, e.title, e.artist, e.year, e.movement, card_tags(e), mtime(tdir / "main.jpg"),
-            [(f, a, mtime(Path(f))) for f, a in parts], colours]).encode()).hexdigest()
-        if sigs.get(e.source) != sig or not (tdir / "card.jpg").exists():
-            jobs.append((e, near, sig))
-
-    def work(job):
-        e, near, _ = job
-        save_jpeg(compose_card(out, e, near, colours), stem_dir(out, ".thumbs", e.path) / "card.jpg", THUMB_QUALITY, 0)
-
-    for (e, _, sig), _ in zip(jobs, pmap(work, jobs)):
-        sigs[e.source] = sig
-    sigs = {k: v for k, v in sigs.items() if k in index}
-    tmp = sig_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(sigs, ensure_ascii=False, indent=0) + "\n")
-    os.replace(tmp, sig_path)
-    if jobs:
-        print(f"{len(jobs)} gallery cards composed", flush=True)
-    return len(jobs)
 
 
 # Paintings processed concurrently. The GPU work is serialised in the model server;
@@ -1233,7 +1098,6 @@ def build(args) -> int:
         args.out.mkdir(parents=True, exist_ok=True)
         save_index(index_path, index)
     ensure_outputs(args.out, index, size, sizes, fresh)  # after dropping entries whose source is gone
-    ensure_cards(args.out, index)
     pruned = prune(args.out, index)
     print(f"{changed} changed, {pruned} stale files pruned, {len(index)} wallpapers in {args.out}")
     return 0
@@ -1303,7 +1167,7 @@ def prune(out: Path, index: dict[str, Entry]) -> int:
     keep = set()
     for e in index.values():
         keep.add(out / e.path)
-        keep.update(stem_dir(out, ".thumbs", e.path) / f"{v}.jpg" for v in [*VARIANTS, "main", "tile", "card"])
+        keep.update(stem_dir(out, ".thumbs", e.path) / f"{v}.jpg" for v in [*VARIANTS, "tile"])
         keep.update(stem_dir(out, ".variants", e.path) / f"{v}.jpg" for v in VARIANTS)
     n = 0
     # Only generated trees: originals/ (and anything else under OUT) is never touched.

@@ -1,0 +1,84 @@
+diff --git a/src/theme/mod.rs b/src/theme/mod.rs
+index 1d7b305..a78a0f7 100644
+--- a/src/theme/mod.rs
++++ b/src/theme/mod.rs
+@@ -73,14 +73,16 @@ pub fn setup_themes(elephant: bool, theme: String, is_service: bool) {
+ 
+     let combined = if elephant {
+         let mut result = files;
+-        let additional = PROVIDERS.get().unwrap().iter().map(|v| {
++        // Each provider can have a list item (item_<p>.xml) and a grid item
++        // (item_<p>_grid.xml, used while the provider shows as a grid).
++        let additional = PROVIDERS.get().unwrap().iter().flat_map(|v| {
+             let p = if v.0.contains("menus:") {
+                 v.0.replace("menus:", "menus-")
+             } else {
+                 v.0.to_string()
+             };
+ 
+-            format!("item_{}.xml", p)
++            [format!("item_{}.xml", p), format!("item_{}_grid.xml", p)]
+         });
+         result.extend(additional);
+         result
+@@ -192,7 +194,7 @@ fn setup_theme_from_path(path: PathBuf, files: &Vec<String>) -> Option<Theme> {
+                     let key = name
+                         .strip_prefix("item_")
+                         .unwrap()
+-                        .strip_suffix(".xml")
++                        .strip_suffix("_grid.xml")
+                         .unwrap();
+ 
+                     let actual_key = if key.contains("menus-") {
+diff --git a/src/ui/window.rs b/src/ui/window.rs
+index a92fdae..fc70728 100644
+--- a/src/ui/window.rs
++++ b/src/ui/window.rs
+@@ -1677,25 +1677,31 @@ pub fn handle_grid_setting() {
+         return;
+     }
+ 
+-    if let Some(cols) = &get_config().columns
+-        && let Some(c) = cols.get(&p)
+-    {
+-        with_window(|w| {
+-            w.items.remove_all();
+-            w.list.set_max_columns(*c);
+-            w.list.set_min_columns(*c);
++    // A provider without its own column count goes back to the layout's, so a
++    // grid menu doesn't leave its columns behind for the next menu.
++    let configured = get_config().columns.as_ref().and_then(|cols| cols.get(&p).copied());
+ 
+-            let is_grid = *c > 1;
++    with_window(|w| {
++        let c = configured.unwrap_or(w.list_max_columns);
+ 
+-            set_is_grid(is_grid);
++        if w.list.max_columns() == c && is_grid() == (c > 1) {
++            return;
++        }
+ 
+-            if is_grid {
+-                w.list.add_css_class("grid");
+-            } else {
+-                w.list.remove_css_class("grid");
+-            }
+-        });
+-    }
++        w.items.remove_all();
++        w.list.set_max_columns(c);
++        w.list.set_min_columns(c);
++
++        let is_grid = c > 1;
++
++        set_is_grid(is_grid);
++
++        if is_grid {
++            w.list.add_css_class("grid");
++        } else {
++            w.list.remove_css_class("grid");
++        }
++    });
+ }
+ 
+ pub fn handle_changed_items() {

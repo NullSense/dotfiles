@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A painting as a grid tile (wallpaper picker painting lists, [columns] in
+     walker's config.toml): its smart-crop tile.jpg (the entry's Icon, a 640x360
+     file walker loads into the GtkPicture) over title and artist. The same file
+     serves every painting-list menu: the other item_menus-*_grid.xml are links
+     to it. Needs the patched walker (~/.dotfiles/patches/walker/0002-*), which
+     reads per-provider grid templates. -->
+<interface>
+  <requires lib="gtk" version="4.0"></requires>
+  <object class="GtkBox" id="ItemBox">
+    <style>
+      <class name="item-box"></class>
+      <class name="tile"></class>
+    </style>
+    <property name="orientation">vertical</property>
+    <property name="spacing">6</property>
+    <child>
+      <object class="GtkPicture" id="ItemImage">
+        <style>
+          <class name="item-image"></class>
+        </style>
+        <!-- cover, fixed 16:9 height so rows don't jump while tiles load -->
+        <property name="content-fit">cover</property>
+        <property name="can-shrink">true</property>
+        <property name="height-request">124</property>
+        <property name="hexpand">true</property>
+      </object>
+    </child>
+    <child>
+      <object class="GtkBox" id="ItemTextBox">
+        <style>
+          <class name="item-text-box"></class>
+        </style>
+        <property name="orientation">vertical</property>
+        <property name="spacing">0</property>
+        <child>
+          <object class="GtkLabel" id="ItemText">
+            <style>
+              <class name="item-text"></class>
+            </style>
+            <property name="xalign">0</property>
+            <property name="ellipsize">end</property>
+            <property name="single-line-mode">true</property>
+          </object>
+        </child>
+        <child>
+          <object class="GtkLabel" id="ItemSubtext">
+            <style>
+              <class name="item-subtext"></class>
+            </style>
+            <property name="xalign">0</property>
+            <property name="ellipsize">end</property>
+            <property name="single-line-mode">true</property>
+          </object>
+        </child>
+      </object>
+    </child>
+  </object>
+</interface>

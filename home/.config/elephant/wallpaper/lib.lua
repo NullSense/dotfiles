@@ -13,9 +13,10 @@
 --   every fit menu ─→ "More like this" ─→ <fit>Similar… e.g. wallpaperListSimilar ─→ wallpaperListSimilarFit
 -- A submenu learns what was picked from lastMenuValue(<parent menu>), so each
 -- parent has its own similar/fit pair (wallpaper_*_similar*.lua).
--- Painting lists preview each painting's gallery card (.thumbs/…/card.jpg:
--- the smart crop, its 4 nearest paintings and a caption); fit menus preview the
--- plain 2560x1440 render of each option.
+-- Painting lists (and "More like this") show as a grid of painting tiles in walker
+-- (Icon = .thumbs/…/tile.jpg; columns and tile template in walker's config.toml
+-- and themes/wallpaper/item_menus-*_grid.xml); the big pane previews the selected
+-- painting's 2560x1440 smart crop. Fit menus preview each option's own render.
 
 local M = {}
 
@@ -141,9 +142,9 @@ function M.thumb(row, variant)
   return p
 end
 
--- Gallery card for painting lists (falls back to the plain preview).
-function M.card(row)
-  local p = M.lib .. "/.thumbs/" .. row.stem .. "/card.jpg"
+-- 640x360 grid tile (falls back to the preview until a build has made it).
+function M.tile(row)
+  local p = M.lib .. "/.thumbs/" .. row.stem .. "/tile.jpg"
   if M.exists(p) then
     return p
   end
@@ -405,7 +406,8 @@ function M.painting_entry(r, current, favs, fit_menu)
     Subtext = table.concat(meta, "  ·  "),
     Value = r.source,
     Keywords = keywords(r),
-    Preview = M.card(r),
+    Icon = M.tile(r),
+    Preview = M.thumb(r),
     PreviewType = "file",
     SubMenu = fit_menu,
     Actions = { favorite = "wallpaper-crop --fav " .. M.sh(r.source) },
@@ -479,7 +481,7 @@ function M.fit_entries(source, similar_menu)
       Subtext = #row.near .. " most similar paintings in the library  ·  each opens its own fit options",
       Value = row.source,
       SubMenu = similar_menu,
-      Preview = M.card(row),
+      Preview = M.thumb(row),
       PreviewType = "file",
     })
   end

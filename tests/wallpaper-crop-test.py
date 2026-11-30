@@ -139,7 +139,9 @@ def test_every_output_is_one_step_from_the_source(tmp: Path) -> None:
         wc.render_outputs(src, e, outs)
     finally:
         wc.resample = real
-    assert len(calls) == len(outs) == 3 + 5
+    # 3 wallpaper renders + 3 previews + the grid tile (no gallery-card parts)
+    assert len(calls) == len(outs) == 3 + 3 + 1
+    assert [o.path.name for o in outs][-1] == "tile.jpg" and outs[-1].size == wc.TILE
     for o in outs:
         assert Image.open(o.path).size == o.size, o
     assert calls[0] == ((0.0, 312.0, 6000.0, 3687.0), (3840, 2160))

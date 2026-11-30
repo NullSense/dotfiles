@@ -38,21 +38,36 @@ additional_theme_location  = "~/.local/share/omarchy/default/walker/themes/"
 "archlinuxpkgs"      = { input = " Arch package…",      list = "" }
 "menus:wallpaperHome" = { input = " Wallpapers  ·  Enter: open  ·  type to filter", list = "Run wallpaper-crop to build the library" }
 "menus:wallpaperFacet" = { input = " Browse…  ·  Enter: open  ·  Esc: back", list = "" }
-"menus:wallpaperWorks" = { input = " Search title, artist, subject, mood, year…  ·  Enter: fit options  ·  Ctrl+F: ★  ·  Esc: back", list = "No matching paintings" }
-"menus:wallpaperList" = { input = " Search title, artist, subject, mood, year…  ·  Enter: fit options  ·  Ctrl+F: ★  ·  Esc: back", list = "No matching paintings" }
-"menus:omarchyBackgroundSelector" = { input = " Search title, artist, subject, mood, year…  ·  Enter: fit options  ·  Ctrl+F: ★  ·  Esc: back", list = "No matching paintings" }
+"menus:wallpaperWorks" = { input = " Search title, artist, subject, mood, year…  ·  arrows: move  ·  Enter: fit options  ·  Ctrl+F: ★  ·  Esc: back", list = "No matching paintings" }
+"menus:wallpaperList" = { input = " Search title, artist, subject, mood, year…  ·  arrows: move  ·  Enter: fit options  ·  Ctrl+F: ★  ·  Esc: back", list = "No matching paintings" }
+"menus:omarchyBackgroundSelector" = { input = " Search title, artist, subject, mood, year…  ·  arrows: move  ·  Enter: fit options  ·  Ctrl+F: ★  ·  Esc: back", list = "No matching paintings" }
 "menus:wallpaperWorksFit" = { input = " Fit to screen  ·  Enter: apply  ·  Esc: back", list = "" }
 "menus:wallpaperListFit" = { input = " Fit to screen  ·  Enter: apply  ·  Esc: back", list = "" }
 "menus:wallpaperVariants" = { input = " Fit to screen  ·  Enter: apply  ·  Esc: back", list = "" }
+"menus:wallpaperWorksSimilar" = { input = " Paintings most like this one  ·  arrows: move  ·  Enter: fit options  ·  Ctrl+F: ★  ·  Esc: back", list = "No similar paintings yet (run a library build)" }
+"menus:wallpaperListSimilar" = { input = " Paintings most like this one  ·  arrows: move  ·  Enter: fit options  ·  Ctrl+F: ★  ·  Esc: back", list = "No similar paintings yet (run a library build)" }
+"menus:wallpaperVariantsSimilar" = { input = " Paintings most like this one  ·  arrows: move  ·  Enter: fit options  ·  Ctrl+F: ★  ·  Esc: back", list = "No similar paintings yet (run a library build)" }
 
 [keybinds]
 quick_activate = []
 
 [columns]
 symbols = 1
+# Wallpaper picker painting lists: a grid of painting tiles beside the big
+# preview (tile template themes/wallpaper/item_menus-*_grid.xml). Every other
+# menu keeps the layout's single column (patched walker, see
+# ~/.dotfiles/patches/walker/).
+"menus:wallpaperWorks" = 2
+"menus:wallpaperList" = 2
+"menus:wallpaperWorksSimilar" = 2
+"menus:wallpaperListSimilar" = 2
+"menus:wallpaperVariantsSimilar" = 2
 
 [providers]
 max_results = 256
+# Painting lists show the whole library (255 paintings on 2026-11-30, and the
+# watcher keeps adding), not the first 256.
+max_results_provider = { "menus:wallpaperList" = 10000, "menus:wallpaperWorks" = 10000, "menus:omarchyBackgroundSelector" = 10000 }
 default = ["desktopapplications", "websearch"]
 
 # Prefix routing — type these characters to switch provider mid-search:
@@ -83,9 +98,8 @@ provider = "clipboard"
 # Wallpaper picker (elephant menus wallpaper_*.lua): painting rows have two
 # actions, open the fit options and toggle favourite. Walker only auto-binds
 # Return for single-action items, so bind both explicitly. Favourite reloads to
-# show the star; a reload resets the selection to the top, but these lists open
-# rotated to the item last used in them (lib.lua M.rotate), so the cursor stays
-# on the painting just favourited.
+# show the star; the patched walker keeps the cursor on the painting across
+# that reload (~/.dotfiles/patches/walker/0001-*).
 [providers.actions]
 "menus:wallpaperWorks" = [
   { action = "menus:open", label = "fit options", default = true, bind = "Return", after = "Nothing" },
@@ -96,6 +110,18 @@ provider = "clipboard"
   { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
 ]
 "menus:omarchyBackgroundSelector" = [
+  { action = "menus:open", label = "fit options", default = true, bind = "Return", after = "Nothing" },
+  { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
+]
+"menus:wallpaperWorksSimilar" = [
+  { action = "menus:open", label = "fit options", default = true, bind = "Return", after = "Nothing" },
+  { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
+]
+"menus:wallpaperListSimilar" = [
+  { action = "menus:open", label = "fit options", default = true, bind = "Return", after = "Nothing" },
+  { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
+]
+"menus:wallpaperVariantsSimilar" = [
   { action = "menus:open", label = "fit options", default = true, bind = "Return", after = "Nothing" },
   { action = "favorite", label = "★ favourite", bind = "ctrl f", after = "AsyncReload" },
 ]

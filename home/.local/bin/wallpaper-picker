@@ -10,6 +10,9 @@ if [ "${1:-}" = --with-theme-backgrounds ]; then
   shift
 fi
 
-wallpaper-crop --refresh-displays || exit $?
+# Rendering missing previews or waiting for the wallpaper transaction can take
+# longer than opening the picker. Let Walker open with the prepared cache.
+runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+flock -n "$runtime/wallpaper-picker-refresh.lock" wallpaper-crop --refresh-displays </dev/null >/dev/null 2>&1 &
 
 exec omarchy-launch-walker --minheight 0 --maxheight 720 -m "menus:$provider" -t wallpaper "$@"

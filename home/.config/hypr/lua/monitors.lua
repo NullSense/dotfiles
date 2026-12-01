@@ -71,6 +71,11 @@ hl.workspace_rule({
 })
 
 hl.workspace_rule({
+    workspace = "11",
+    monitor = "DP-2",
+})
+
+hl.workspace_rule({
     workspace = "special:dropdown",
 })
 

@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -15,8 +16,10 @@ def check_picker_entrypoints() -> None:
     with TemporaryDirectory() as path:
         stubs = Path(path)
         warmup = stubs / "model-warmup"
+        refresh = stubs / "refresh"
         for name, script in {
-            "wallpaper-crop": 'printf "refresh %s\\n" "$*"',
+            "wallpaper-crop": 'if [ "$1" = --refresh-displays ]; then '
+                              'printf "%s\\n" "$*" > "$WALLPAPER_PICKER_TEST_REFRESH"; exit 23; fi; printf "{}"',
             "omarchy-launch-walker": 'printf "launch %s\\n" "$*"',
             "curl": 'touch "$WALLPAPER_PICKER_TEST_WARMUP"; exit 1',
         }.items():
@@ -24,19 +27,26 @@ def check_picker_entrypoints() -> None:
             stub.write_text(f"#!/bin/sh\n{script}\n")
             stub.chmod(0o755)
         env = dict(os.environ, PATH=os.pathsep.join((str(stubs), str(BIN), os.environ["PATH"])),
-                   WALLPAPER_PICKER_TEST_WARMUP=str(warmup))
+                   XDG_RUNTIME_DIR=str(stubs), WALLPAPER_PICKER_TEST_WARMUP=str(warmup),
+                   WALLPAPER_PICKER_TEST_REFRESH=str(refresh))
         extension = HOME_FILES / ".config/omarchy/extensions/menu.sh"
         for command, provider in (
             ([str(BIN / "wallpaper-picker"), "--width", "900"], "wallpaperHome"),
             (["bash", "-c", 'source "$1"; show_background_menu', "bash", str(extension)],
              "omarchyBackgroundSelector"),
         ):
+            refresh.unlink(missing_ok=True)
             result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5, check=True)
             args = " --width 900" if provider == "wallpaperHome" else ""
             assert result.stdout.splitlines() == [
-                "refresh --refresh-displays",
                 f"launch --minheight 0 --maxheight 720 -m menus:{provider} -t wallpaper{args}",
             ], result.stdout
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and (not refresh.exists() or not refresh.stat().st_size):
+                time.sleep(0.01)
+            assert refresh.read_text() == "--refresh-displays\n"
+            subprocess.run(["flock", "-w", "2", str(stubs / "wallpaper-picker-refresh.lock"), "true"],
+                           check=True, timeout=3)
         assert not warmup.exists(), "opening the picker must leave model startup to search"
 
         tile = stubs / "prepared.jpg"
@@ -57,7 +67,7 @@ jsonEncode = function(value) return value end
 local row = picker.home_entries("")[1]
 assert(row.PreviewType == "artwork")
 assert(row.Preview.grid[1] == dir .. "/prepared.jpg")
-assert(row.Preview.grid[2] == dir .. "/thumb/missing.jpg")
+assert(row.Preview.grid[2] == dir .. "/preview/missing.jpg")
 """)
 
 

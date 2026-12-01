@@ -5,7 +5,7 @@ Parent = "wallpaperHome"
 Cache = false
 HideFromProviderlist = true
 FixedOrder = true
-SearchPriority = { "keywords" }
+ProviderOrder = true
 
 local W = dofile(os.getenv("HOME") .. "/.config/elephant/wallpaper/lib.lua")
 

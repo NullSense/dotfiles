@@ -59,6 +59,16 @@ overrides. The wallpaper template centers artwork in a fixed tile and uses a
 native symbolic icon for navigation and settings. Back restores the query and
 selection of the menu that opened the submenu.
 
+## 0008: carry the selected value through menus
+
+Elephant's menu-open response may carry the selected row's value. Walker sends
+that value with queries for the destination menu and restores it with the
+previous query and selection on Back. Opening a provider directly clears the
+value. The added protocol fields default to empty with packaged Elephant.
+
+This patch pairs with the [Elephant patch](../elephant/README.md). Install the
+updated Walker before switching Elephant to its patched release.
+
 ## Install
 
 Installed as `~/.local/bin/walker` (ahead of `/usr/bin/walker` from walker-bin
@@ -75,7 +85,7 @@ After a walker-bin upgrade, rebuild against the new tag (or delete
     for p in 0001-keep-selection-on-async-reload 0002-reachable-hints-and-back-navigation-cursor \
              0003-esc-follows-navigation-history 0004-hold-activations-while-querying \
              0005-native-image-preview 0006-load-theme-preview-and-refresh-status \
-             0007-share-menu-row-template; do
+             0007-share-menu-row-template 0008-pass-menu-value-through-navigation; do
       git -C "$root/walker" apply ~/.dotfiles/patches/walker/$p.patch
     done
     CARGO_TARGET_DIR="$root/target" cargo build --release --locked --manifest-path "$root/walker/Cargo.toml"

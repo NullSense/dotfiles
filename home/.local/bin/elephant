@@ -1,0 +1,8 @@
+#!/bin/sh
+# Keep the Go daemon and provider plugins on the same release.
+prefix=${XDG_DATA_HOME:-"$HOME/.local/share"}/elephant-patched/current
+if release=$(readlink -f -- "$prefix") && [ -x "$release/bin/elephant" ] && [ -f "$release/providers/menus.so" ]; then
+  export ELEPHANT_PROVIDER_DIR=${ELEPHANT_PROVIDER_DIR:-"$release/providers"}
+  exec "$release/bin/elephant" "$@"
+fi
+exec /usr/bin/elephant "$@"

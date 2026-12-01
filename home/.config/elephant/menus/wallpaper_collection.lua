@@ -5,10 +5,11 @@ Parent = "wallpaperHome"
 Cache = false
 HideFromProviderlist = true
 FixedOrder = true
-SearchPriority = { "keywords" }
+UseMenuValue = true
+ProviderOrder = true
 
 local W = dofile(os.getenv("HOME") .. "/.config/elephant/wallpaper/lib.lua")
 
-function GetEntries(query)
-  return W.collection_entries(query)
+function GetEntries(query, value)
+  return W.collection_entries(query, value)
 end

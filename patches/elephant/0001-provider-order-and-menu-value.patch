@@ -1,0 +1,748 @@
+diff --git a/cmd/elephant/elephant.go b/cmd/elephant/elephant.go
+index 3f7767e..8f3b95e 100644
+--- a/cmd/elephant/elephant.go
++++ b/cmd/elephant/elephant.go
+@@ -146,9 +146,12 @@ WantedBy=graphical-session.target
+ 						Name: "menu",
+ 					},
+ 				},
++				Flags: []cli.Flag{
++					&cli.StringFlag{Name: "value", Usage: "pass a value to the menu"},
++				},
+ 				Usage: "send request to open a menu",
+ 				Action: func(ctx context.Context, cmd *cli.Command) error {
+-					client.RequestMenu(cmd.StringArg("menu"))
++					client.RequestMenu(cmd.StringArg("menu"), cmd.String("value"))
+ 					return nil
+ 				},
+ 			},
+diff --git a/internal/comm/client/menu.go b/internal/comm/client/menu.go
+index 3cc305a..4f343bd 100644
+--- a/internal/comm/client/menu.go
++++ b/internal/comm/client/menu.go
+@@ -9,9 +9,10 @@ import (
+ 	"github.com/abenz1267/elephant/v2/pkg/pb/pb"
+ )
+ 
+-func RequestMenu(menu string) {
++func RequestMenu(menu, value string) {
+ 	req := pb.MenuRequest{
+-		Menu: menu,
++		Menu:      menu,
++		MenuValue: value,
+ 	}
+ 
+ 	b, err := json.Marshal(&req)
+diff --git a/internal/comm/handlers/menurequesthandler.go b/internal/comm/handlers/menurequesthandler.go
+index 99573dc..8de7bd6 100644
+--- a/internal/comm/handlers/menurequesthandler.go
++++ b/internal/comm/handlers/menurequesthandler.go
+@@ -2,7 +2,6 @@ package handlers
+ 
+ import (
+ 	"encoding/json"
+-	"fmt"
+ 	"log/slog"
+ 	"net"
+ 
+@@ -30,5 +29,5 @@ func (a *MenuRequest) Handle(format uint8, cid uint32, conn net.Conn, data []byt
+ 		}
+ 	}
+ 
+-	ProviderUpdated <- fmt.Sprintf("%s:%s", "menus", req.Menu)
++	OpenMenu(req.Menu, req.MenuValue)
+ }
+diff --git a/internal/comm/handlers/queryrequesthandler.go b/internal/comm/handlers/queryrequesthandler.go
+index 7193c56..605cf7b 100644
+--- a/internal/comm/handlers/queryrequesthandler.go
++++ b/internal/comm/handlers/queryrequesthandler.go
+@@ -162,7 +162,13 @@ func (h *QueryRequest) Handle(format uint8, cid uint32, conn net.Conn, data []by
+ 		go func(text string, wg *sync.WaitGroup) {
+ 			defer wg.Done()
+ 			if p, ok := providers.Providers[v]; ok {
+-				res := p.Query(conn, text, runes, len(req.Providers) == 1, req.Exactsearch, format)
++				single := len(req.Providers) == 1
++				var res []*pb.QueryResponse_Item
++				if single && p.QueryWithMenuValue != nil && req.MenuValue != "" {
++					res = p.QueryWithMenuValue(conn, text, runes, single, req.Exactsearch, format, req.MenuValue)
++				} else {
++					res = p.Query(conn, text, runes, single, req.Exactsearch, format)
++				}
+ 
+ 				mut.Lock()
+ 				entries = append(entries, res...)
+diff --git a/internal/comm/handlers/subscriberequesthandler.go b/internal/comm/handlers/subscriberequesthandler.go
+index 1e55333..df194e8 100644
+--- a/internal/comm/handlers/subscriberequesthandler.go
++++ b/internal/comm/handlers/subscriberequesthandler.go
+@@ -46,6 +46,7 @@ var (
+ 	sid             atomic.Uint32
+ 	subs            map[uint32]*sub
+ 	ProviderUpdated chan string
++	menuOpened      chan pb.SubscribeResponse
+ 	mut             sync.Mutex
+ )
+ 
+@@ -68,13 +69,20 @@ func init() {
+ 	sid.Store(100_000_000)
+ 	subs = make(map[uint32]*sub)
+ 	ProviderUpdated = make(chan string)
++	menuOpened = make(chan pb.SubscribeResponse)
+ 
+ 	// go checkHealth()
+ 
+ 	// handle general realtime subs
+ 	go func() {
+-		for p := range ProviderUpdated {
+-			value := p
++		for {
++			var value, menuValue string
++			select {
++			case value = <-ProviderUpdated:
++			case open := <-menuOpened:
++				value, menuValue = open.Value, open.MenuValue
++			}
++			p := value
+ 
+ 			if strings.HasPrefix(p, "menus:") {
+ 				p = "menus"
+@@ -84,18 +92,21 @@ func init() {
+ 				p = "bluetooth"
+ 			}
+ 
+-			toDelete := []uint32{}
+-
+-			for k, v := range subs {
++			mut.Lock()
++			var listeners []*sub
++			for _, v := range subs {
+ 				if v.provider == p && v.interval == 0 && v.query == "" {
+-					if ok := updated(v.format, v.conn, value); !ok {
+-						toDelete = append(toDelete, k)
+-					}
++					listeners = append(listeners, v)
+ 				}
+ 			}
++			mut.Unlock()
+ 
+-			for _, v := range toDelete {
+-				delete(subs, v)
++			for _, listener := range listeners {
++				if !updated(listener.format, listener.conn, value, menuValue) {
++					mut.Lock()
++					delete(subs, listener.sid)
++					mut.Unlock()
++				}
+ 			}
+ 		}
+ 	}()
+@@ -144,7 +155,7 @@ func watch(format uint8, s *sub, conn net.Conn) {
+ 			if len(res) != len(s.results) {
+ 				s.results = res
+ 
+-				if ok := updated(format, conn, ""); !ok {
++				if ok := updated(format, conn, "", ""); !ok {
+ 					delete(subs, s.sid)
+ 				}
+ 
+@@ -156,7 +167,7 @@ func watch(format uint8, s *sub, conn net.Conn) {
+ 				if !equals(v, s.results[k]) {
+ 					s.results = res
+ 
+-					if ok := updated(format, conn, ""); !ok {
++					if ok := updated(format, conn, "", ""); !ok {
+ 						delete(subs, s.sid)
+ 					}
+ 
+@@ -169,9 +180,15 @@ func watch(format uint8, s *sub, conn net.Conn) {
+ 	}
+ }
+ 
+-func updated(format uint8, conn net.Conn, value string) bool {
++// OpenMenu publishes the input for this navigation without changing another menu's state.
++func OpenMenu(menu, value string) {
++	menuOpened <- pb.SubscribeResponse{Value: "menus:" + menu, MenuValue: value}
++}
++
++func updated(format uint8, conn net.Conn, value, menuValue string) bool {
+ 	resp := pb.SubscribeResponse{
+-		Value: value,
++		Value:     value,
++		MenuValue: menuValue,
+ 	}
+ 
+ 	var b []byte
+diff --git a/internal/providers/load.go b/internal/providers/load.go
+index 9258cb4..58cd81a 100644
+--- a/internal/providers/load.go
++++ b/internal/providers/load.go
+@@ -34,6 +34,7 @@ type Provider struct {
+ 	Icon                 func() string
+ 	Activate             func(single bool, identifier, action, query, args string, format uint8, conn net.Conn)
+ 	Query                func(conn net.Conn, query string, runes []rune, single bool, exact bool, format uint8) []*pb.QueryResponse_Item
++	QueryWithMenuValue   func(conn net.Conn, query string, runes []rune, single bool, exact bool, format uint8, value string) []*pb.QueryResponse_Item
+ }
+ 
+ var (
+@@ -194,6 +195,9 @@ func Load(setup bool) {
+ 					}
+ 
+ 					if *n == "menus" {
++						if queryMenu, err := p.Lookup("QueryWithMenuValue"); err == nil {
++							provider.QueryWithMenuValue = queryMenu.(func(net.Conn, string, []rune, bool, bool, uint8, string) []*pb.QueryResponse_Item)
++						}
+ 						common.LoadMenus()
+ 					}
+ 
+diff --git a/internal/providers/menus/setup.go b/internal/providers/menus/setup.go
+index df12400..ccbcb4e 100644
+--- a/internal/providers/menus/setup.go
++++ b/internal/providers/menus/setup.go
+@@ -9,6 +9,7 @@ import (
+ 	"os/exec"
+ 	"slices"
+ 	"strings"
++	"sync"
+ 	"syscall"
+ 	"time"
+ 
+@@ -25,6 +26,7 @@ var (
+ 	NamePretty = "Menus"
+ 	h          = history.Load(Name)
+ 	host       = ""
++	entriesMu  sync.Mutex
+ )
+ 
+ //go:embed README.md
+@@ -85,7 +87,10 @@ func Activate(single bool, identifier, action string, query string, args string,
+ 		m := ""
+ 
+ 		if strings.HasPrefix(identifier, "menus:") {
+-			splits := strings.Split(identifier, ":")
++			splits := strings.SplitN(identifier, ":", 4)
++			if len(splits) < 4 {
++				return
++			}
+ 			submenu = splits[1]
+ 			m = splits[2]
+ 		} else {
+@@ -94,6 +99,7 @@ func Activate(single bool, identifier, action string, query string, args string,
+ 
+ 		terminal := false
+ 
++		entriesMu.Lock()
+ 		if v, ok := common.Menus[m]; ok {
+ 			for _, entry := range v.Entries {
+ 				if identifier == entry.Identifier {
+@@ -107,8 +113,21 @@ func Activate(single bool, identifier, action string, query string, args string,
+ 			}
+ 		}
+ 
+-		if submenu != "" && action == "menus:open" {
+-			handlers.ProviderUpdated <- fmt.Sprintf("%s:%s", Name, submenu)
++		entriesMu.Unlock()
++
++		if target := e.SubMenuActions[action]; target != "" {
++			handlers.OpenMenu(target, e.Value)
++			return
++		}
++
++		if submenu != "" && action == ActionOpen {
++			if target := common.Menus[submenu]; target != nil && target.UseMenuValue {
++				if menu != nil {
++					handlers.OpenMenu(submenu, e.Value)
++				}
++			} else {
++				handlers.OpenMenu(submenu, "")
++			}
+ 			return
+ 		}
+ 
+@@ -129,7 +148,7 @@ func Activate(single bool, identifier, action string, query string, args string,
+ 			}
+ 		}
+ 
+-		if run == "" {
++		if run == "" && menu != nil {
+ 			if len(menu.Actions) != 0 {
+ 				if val, ok := menu.Actions[action]; ok {
+ 					run = val
+@@ -137,7 +156,7 @@ func Activate(single bool, identifier, action string, query string, args string,
+ 			}
+ 		}
+ 
+-		if run == "" {
++		if run == "" && menu != nil {
+ 			run = menu.Action
+ 		}
+ 
+@@ -220,7 +239,7 @@ func Activate(single bool, identifier, action string, query string, args string,
+ 			h.Save(query, identifier)
+ 		}
+ 
+-		if slices.Contains(menu.AsyncActions, action) {
++		if menu != nil && slices.Contains(menu.AsyncActions, action) {
+ 			updated := itemToEntry(format, query, conn, menu.Actions, menu.NamePretty, single, menu.Icon, menu.HideNamePrettyPrefix, &e)
+ 			handlers.UpdateItem(format, query, conn, updated)
+ 
+@@ -249,6 +268,13 @@ func getHaystack(entry common.Entry, menu *common.Menu) []string {
+ }
+ 
+ func Query(conn net.Conn, query string, runes []rune, single bool, exact bool, format uint8) []*pb.QueryResponse_Item {
++	return QueryWithMenuValue(conn, query, runes, single, exact, format, "")
++}
++
++func QueryWithMenuValue(conn net.Conn, query string, runes []rune, single bool, exact bool, format uint8, value string) []*pb.QueryResponse_Item {
++	entriesMu.Lock()
++	defer entriesMu.Unlock()
++
+ 	slab := common.AcquireFuzzySlab()
+ 	defer common.ReleaseFuzzySlab(slab)
+ 
+@@ -271,9 +297,14 @@ func Query(conn net.Conn, query string, runes []rune, single bool, exact bool, f
+ 		}
+ 
+ 		if v.IsLua && (len(v.Entries) == 0 || !v.Cache) {
+-			v.CreateLuaEntries(query)
++			menuValue := ""
++			if v.Name == menu {
++				menuValue = value
++			}
++			v.CreateLuaEntriesWithValue(query, menuValue)
+ 		}
+ 
++		providerOrder := v.ProviderOrder && single && v.Name == menu
+ 		for k, me := range v.Entries {
+ 			if len(me.Hosts) > 0 && !slices.Contains(me.Hosts, host) {
+ 				continue
+@@ -281,6 +312,12 @@ func Query(conn net.Conn, query string, runes []rune, single bool, exact bool, f
+ 
+ 			e := itemToEntry(format, query, conn, v.Actions, v.NamePretty, single, v.Icon, v.HideNamePrettyPrefix, &v.Entries[k])
+ 
++			if providerOrder {
++				e.Score = 1_000_000 - int32(k)
++				entries = append(entries, e)
++				continue
++			}
++
+ 			if v.FixedOrder {
+ 				e.Score = 1_000_000 - int32(k)
+ 			}
+@@ -394,6 +431,12 @@ func itemToEntry(format uint8, query string, conn net.Conn, menuActions map[stri
+ 		actions = append(actions, k)
+ 	}
+ 
++	for k := range me.SubMenuActions {
++		if !slices.Contains(actions, k) {
++			actions = append(actions, k)
++		}
++	}
++
+ 	for k := range menuActions {
+ 		if !slices.Contains(actions, k) {
+ 			actions = append(actions, k)
+diff --git a/internal/providers/menus/setup_test.go b/internal/providers/menus/setup_test.go
+index 064ac5d..db27591 100644
+--- a/internal/providers/menus/setup_test.go
++++ b/internal/providers/menus/setup_test.go
+@@ -59,3 +59,75 @@ func TestQueryCustomMenuUsesUndecoratedSearchRunes(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestProviderOrderPreservesRowsAndIDs(t *testing.T) {
++	originalMenus := common.Menus
++	t.Cleanup(func() { common.Menus = originalMenus })
++
++	common.Menus = map[string]*common.Menu{
++		"art": {
++			Name:          "art",
++			IsLua:         true,
++			ProviderOrder: true,
++			LuaString: `
++				function GetEntries(query)
++					return {
++						{ ID = "first", Text = query == "unmatched" and "Zebra unmatched" or "Zebra renamed" },
++						{ ID = "second", Text = "Alpha" },
++						{ ID = "third", Text = "Alpha" },
++					}
++				end
++			`,
++		},
++	}
++
++	first := Query(nil, "art:unmatched", []rune("unmatched"), true, false, 0)
++	second := Query(nil, "art:another query", []rune("another query"), true, false, 0)
++	if len(first) != 3 || len(second) != 3 {
++		t.Fatalf("provider order lost rows: %v, %v", first, second)
++	}
++	if first[0].Text != "Zebra unmatched" || first[0].Score <= first[1].Score || first[1].Score <= first[2].Score {
++		t.Fatalf("provider order or label changed: %v", first)
++	}
++	for i := range first {
++		if first[i].Fuzzyinfo != nil || first[i].Identifier != second[i].Identifier {
++			t.Fatalf("query changed item identity or added highlight: %v, %v", first[i], second[i])
++		}
++	}
++	if first[1].Identifier == first[2].Identifier {
++		t.Fatal("duplicate labels produced the same row ID")
++	}
++	if global := Query(nil, "unmatched term", []rune("unmatched term"), false, false, 0); len(global) != 0 {
++		t.Fatalf("provider order leaked unrelated rows into global search: %v", global)
++	}
++}
++
++func TestExplicitMenuQueryPreservesRefPerRequest(t *testing.T) {
++	originalMenus := common.Menus
++	t.Cleanup(func() { common.Menus = originalMenus })
++
++	common.Menus = map[string]*common.Menu{
++		"destination": {
++			Name:          "destination",
++			IsLua:         true,
++			ProviderOrder: true,
++			UseMenuValue:  true,
++			LuaString: `
++				function GetEntries(query, value)
++					if value == "" then return {} end
++					return {{ Text = value, Value = query }}
++				end
++			`,
++		},
++	}
++
++	for _, value := range []string{"p:1\t'study'", "p/2", "p:1\t'study'", ""} {
++		got := QueryWithMenuValue(nil, "destination:search", []rune("search"), true, false, 0, value)
++		if value == "" && len(got) == 0 {
++			continue
++		}
++		if len(got) != 1 || got[0].Text != value {
++			t.Fatalf("menu query value %q returned %v", value, got)
++		}
++	}
++}
+diff --git a/pkg/common/menucfg.go b/pkg/common/menucfg.go
+index 1f37f6e..e1741a4 100644
+--- a/pkg/common/menucfg.go
++++ b/pkg/common/menucfg.go
+@@ -57,8 +57,10 @@ type Menu struct {
+ 	HideNamePrettyPrefix bool              `toml:"hide_name_pretty_prefix" desc:"if true, dont prefix with name_pretty in global context" default:"false"`
+ 
+ 	// internal
+-	LuaString string
+-	IsLua     bool `toml:"-"`
++	LuaString     string
++	IsLua         bool `toml:"-"`
++	ProviderOrder bool `toml:"-"`
++	UseMenuValue  bool `toml:"-"`
+ }
+ 
+ func (m *Menu) NewLuaState() *lua.LState {
+@@ -276,6 +278,18 @@ func goValueToLua(L *lua.LState, val any) lua.LValue {
+ }
+ 
+ func (m *Menu) CreateLuaEntries(query string) {
++	m.CreateLuaEntriesWithValue(query, "")
++}
++
++func (m *Menu) CreateLuaEntriesWithValue(query, value string) {
++	args := []lua.LValue{lua.LString(query)}
++	if m.UseMenuValue {
++		args = append(args, lua.LString(value))
++	}
++	if m.UseMenuValue || m.ProviderOrder {
++		m.Entries = nil
++	}
++
+ 	state := m.NewLuaState()
+ 
+ 	if state == nil {
+@@ -283,11 +297,13 @@ func (m *Menu) CreateLuaEntries(query string) {
+ 		return
+ 	}
+ 
++	defer state.Close()
++
+ 	if err := state.CallByParam(lua.P{
+ 		Fn:      state.GetGlobal("GetEntries"),
+ 		NRet:    1,
+ 		Protect: true,
+-	}, lua.LString(query)); err != nil {
++	}, args...); err != nil {
+ 		slog.Error(m.Name, "GetLuaEntries", err)
+ 		return
+ 	}
+@@ -341,6 +357,21 @@ func (m *Menu) CreateLuaEntries(query string) {
+ 					entry.Value = string(val.(lua.LString))
+ 				}
+ 
++				if id, ok := item.RawGetString("ID").(lua.LString); ok {
++					entry.ID = string(id)
++				}
++
++				if actions, ok := item.RawGetString("SubMenuActions").(*lua.LTable); ok {
++					entry.SubMenuActions = make(map[string]string)
++					actions.ForEach(func(key, value lua.LValue) {
++						action, actionOK := key.(lua.LString)
++						menu, menuOK := value.(lua.LString)
++						if actionOK && menuOK && action != "" && menu != "" {
++							entry.SubMenuActions[string(action)] = string(menu)
++						}
++					})
++				}
++
+ 				if icon := item.RawGetString("Icon"); icon != lua.LNil {
+ 					entry.Icon = string(icon.(lua.LString))
+ 				}
+@@ -419,13 +450,19 @@ type Entry struct {
+ 	Keywords    []string          `toml:"keywords" desc:"searchable keywords"`
+ 	State       []string          `toml:"state" desc:"state of an item, can be used to f.e. mark it as current"`
+ 
+-	Identifier string `toml:"-"`
+-	Menu       string `toml:"-"`
++	ID             string            `toml:"-"`
++	SubMenuActions map[string]string `toml:"-"`
++	Identifier     string            `toml:"-"`
++	Menu           string            `toml:"-"`
+ }
+ 
+ func (e Entry) CreateIdentifier() string {
+-	md5 := md5.Sum(fmt.Appendf([]byte(""), "%s%s%s%s", e.Menu, e.Text, e.Value, e.Subtext))
+-	return hex.EncodeToString(md5[:])
++	if e.ID != "" {
++		sum := md5.Sum([]byte(e.ID))
++		return hex.EncodeToString(sum[:])
++	}
++	sum := md5.Sum(fmt.Appendf([]byte(""), "%s%s%s%s", e.Menu, e.Text, e.Value, e.Subtext))
++	return hex.EncodeToString(sum[:])
+ }
+ 
+ var (
+@@ -503,6 +540,10 @@ func createLuaMenu(path string) {
+ 	m.LuaString = string(b)
+ 
+ 	state := m.NewLuaState()
++	if state == nil {
++		return
++	}
++	defer state.Close()
+ 
+ 	if val := state.GetGlobal("Name"); val != lua.LNil {
+ 		m.Name = string(val.(lua.LString))
+@@ -605,6 +646,9 @@ func createLuaMenu(path string) {
+ 		m.FixedOrder = bool(val.(lua.LBool))
+ 	}
+ 
++	m.ProviderOrder = state.GetGlobal("ProviderOrder") == lua.LTrue
++	m.UseMenuValue = state.GetGlobal("UseMenuValue") == lua.LTrue
++
+ 	if val := state.GetGlobal("History"); val != lua.LNil {
+ 		m.History = bool(val.(lua.LBool))
+ 	}
+@@ -629,12 +673,15 @@ func createLuaMenu(path string) {
+ 		m.Cache = true
+ 	}
+ 
+-	if m.Cache {
+-		m.CreateLuaEntries("")
+-	}
+-
+-	if len(m.RefreshOnChange) > 0 {
+-		go m.watch()
++	if m.ProviderOrder || m.UseMenuValue {
++		m.Cache = false
++	} else {
++		if m.Cache {
++			m.CreateLuaEntries("")
++		}
++		if len(m.RefreshOnChange) > 0 {
++			go m.watch()
++		}
+ 	}
+ 
+ 	if m.Name == "" || m.NamePretty == "" {
+diff --git a/pkg/pb/menu.proto b/pkg/pb/menu.proto
+index 5703e4b..3c99d61 100644
+--- a/pkg/pb/menu.proto
++++ b/pkg/pb/menu.proto
+@@ -6,4 +6,5 @@ option go_package = "./pb";
+ 
+ message MenuRequest {
+    string menu = 1;
++   string menu_value = 2;
+ }
+diff --git a/pkg/pb/pb/menu.pb.go b/pkg/pb/pb/menu.pb.go
+index c552390..308e3df 100644
+--- a/pkg/pb/pb/menu.pb.go
++++ b/pkg/pb/pb/menu.pb.go
+@@ -1,7 +1,7 @@
+ // Code generated by protoc-gen-go. DO NOT EDIT.
+ // versions:
+-// 	protoc-gen-go v1.36.7
+-// 	protoc        v6.32.1
++// 	protoc-gen-go v1.36.12
++// 	protoc        v7.36.1
+ // source: menu.proto
+ 
+ package pb
+@@ -24,6 +24,7 @@ const (
+ type MenuRequest struct {
+ 	state         protoimpl.MessageState `protogen:"open.v1"`
+ 	Menu          string                 `protobuf:"bytes,1,opt,name=menu,proto3" json:"menu,omitempty"`
++	MenuValue     string                 `protobuf:"bytes,2,opt,name=menu_value,json=menuValue,proto3" json:"menu_value,omitempty"`
+ 	unknownFields protoimpl.UnknownFields
+ 	sizeCache     protoimpl.SizeCache
+ }
+@@ -65,14 +66,23 @@ func (x *MenuRequest) GetMenu() string {
+ 	return ""
+ }
+ 
++func (x *MenuRequest) GetMenuValue() string {
++	if x != nil {
++		return x.MenuValue
++	}
++	return ""
++}
++
+ var File_menu_proto protoreflect.FileDescriptor
+ 
+ const file_menu_proto_rawDesc = "" +
+ 	"\n" +
+ 	"\n" +
+-	"menu.proto\x12\x02pb\"!\n" +
++	"menu.proto\x12\x02pb\"@\n" +
+ 	"\vMenuRequest\x12\x12\n" +
+-	"\x04menu\x18\x01 \x01(\tR\x04menuB\x06Z\x04./pbb\x06proto3"
++	"\x04menu\x18\x01 \x01(\tR\x04menu\x12\x1d\n" +
++	"\n" +
++	"menu_value\x18\x02 \x01(\tR\tmenuValueB\x06Z\x04./pbb\x06proto3"
+ 
+ var (
+ 	file_menu_proto_rawDescOnce sync.Once
+diff --git a/pkg/pb/pb/query.pb.go b/pkg/pb/pb/query.pb.go
+index 34ef24c..67572d8 100644
+--- a/pkg/pb/pb/query.pb.go
++++ b/pkg/pb/pb/query.pb.go
+@@ -1,7 +1,7 @@
+ // Code generated by protoc-gen-go. DO NOT EDIT.
+ // versions:
+-// 	protoc-gen-go v1.36.7
+-// 	protoc        v6.32.1
++// 	protoc-gen-go v1.36.12
++// 	protoc        v7.36.1
+ // source: query.proto
+ 
+ package pb
+@@ -73,6 +73,7 @@ type QueryRequest struct {
+ 	Query         string                 `protobuf:"bytes,2,opt,name=query,proto3" json:"query,omitempty"`
+ 	Maxresults    int32                  `protobuf:"varint,3,opt,name=maxresults,proto3" json:"maxresults,omitempty"`
+ 	Exactsearch   bool                   `protobuf:"varint,4,opt,name=exactsearch,proto3" json:"exactsearch,omitempty"`
++	MenuValue     string                 `protobuf:"bytes,5,opt,name=menu_value,json=menuValue,proto3" json:"menu_value,omitempty"`
+ 	unknownFields protoimpl.UnknownFields
+ 	sizeCache     protoimpl.SizeCache
+ }
+@@ -135,6 +136,13 @@ func (x *QueryRequest) GetExactsearch() bool {
+ 	return false
+ }
+ 
++func (x *QueryRequest) GetMenuValue() string {
++	if x != nil {
++		return x.MenuValue
++	}
++	return ""
++}
++
+ type QueryResponse struct {
+ 	state         protoimpl.MessageState `protogen:"open.v1"`
+ 	Query         string                 `protobuf:"bytes,1,opt,name=query,proto3" json:"query,omitempty"`
+@@ -399,14 +407,16 @@ var File_query_proto protoreflect.FileDescriptor
+ 
+ const file_query_proto_rawDesc = "" +
+ 	"\n" +
+-	"\vquery.proto\x12\x02pb\"\x84\x01\n" +
++	"\vquery.proto\x12\x02pb\"\xa3\x01\n" +
+ 	"\fQueryRequest\x12\x1c\n" +
+ 	"\tproviders\x18\x01 \x03(\tR\tproviders\x12\x14\n" +
+ 	"\x05query\x18\x02 \x01(\tR\x05query\x12\x1e\n" +
+ 	"\n" +
+ 	"maxresults\x18\x03 \x01(\x05R\n" +
+ 	"maxresults\x12 \n" +
+-	"\vexactsearch\x18\x04 \x01(\bR\vexactsearch\"\xeb\x04\n" +
++	"\vexactsearch\x18\x04 \x01(\bR\vexactsearch\x12\x1d\n" +
++	"\n" +
++	"menu_value\x18\x05 \x01(\tR\tmenuValue\"\xeb\x04\n" +
+ 	"\rQueryResponse\x12\x14\n" +
+ 	"\x05query\x18\x01 \x01(\tR\x05query\x12*\n" +
+ 	"\x04item\x18\x02 \x01(\v2\x16.pb.QueryResponse.ItemR\x04item\x12\x10\n" +
+diff --git a/pkg/pb/pb/subscribe.pb.go b/pkg/pb/pb/subscribe.pb.go
+index b981d54..ef07405 100644
+--- a/pkg/pb/pb/subscribe.pb.go
++++ b/pkg/pb/pb/subscribe.pb.go
+@@ -1,7 +1,7 @@
+ // Code generated by protoc-gen-go. DO NOT EDIT.
+ // versions:
+-// 	protoc-gen-go v1.36.7
+-// 	protoc        v6.32.1
++// 	protoc-gen-go v1.36.12
++// 	protoc        v7.36.1
+ // source: subscribe.proto
+ 
+ package pb
+@@ -84,6 +84,7 @@ func (x *SubscribeRequest) GetQuery() string {
+ type SubscribeResponse struct {
+ 	state         protoimpl.MessageState `protogen:"open.v1"`
+ 	Value         string                 `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
++	MenuValue     string                 `protobuf:"bytes,3,opt,name=menu_value,json=menuValue,proto3" json:"menu_value,omitempty"`
+ 	unknownFields protoimpl.UnknownFields
+ 	sizeCache     protoimpl.SizeCache
+ }
+@@ -125,6 +126,13 @@ func (x *SubscribeResponse) GetValue() string {
+ 	return ""
+ }
+ 
++func (x *SubscribeResponse) GetMenuValue() string {
++	if x != nil {
++		return x.MenuValue
++	}
++	return ""
++}
++
+ var File_subscribe_proto protoreflect.FileDescriptor
+ 
+ const file_subscribe_proto_rawDesc = "" +
+@@ -133,9 +141,11 @@ const file_subscribe_proto_rawDesc = "" +
+ 	"\x10SubscribeRequest\x12\x1a\n" +
+ 	"\binterval\x18\x01 \x01(\x05R\binterval\x12\x1a\n" +
+ 	"\bprovider\x18\x02 \x01(\tR\bprovider\x12\x14\n" +
+-	"\x05query\x18\x03 \x01(\tR\x05query\")\n" +
++	"\x05query\x18\x03 \x01(\tR\x05query\"H\n" +
+ 	"\x11SubscribeResponse\x12\x14\n" +
+-	"\x05value\x18\x02 \x01(\tR\x05valueB\x06Z\x04./pbb\x06proto3"
++	"\x05value\x18\x02 \x01(\tR\x05value\x12\x1d\n" +
++	"\n" +
++	"menu_value\x18\x03 \x01(\tR\tmenuValueB\x06Z\x04./pbb\x06proto3"
+ 
+ var (
+ 	file_subscribe_proto_rawDescOnce sync.Once
+diff --git a/pkg/pb/query.proto b/pkg/pb/query.proto
+index c63f58d..f92e74b 100644
+--- a/pkg/pb/query.proto
++++ b/pkg/pb/query.proto
+@@ -9,6 +9,7 @@ message QueryRequest {
+   string query = 2;
+   int32 maxresults = 3;
+   bool exactsearch = 4;
++  string menu_value = 5;
+ }
+ 
+ message QueryResponse {
+diff --git a/pkg/pb/subscribe.proto b/pkg/pb/subscribe.proto
+index 84522b0..d87f456 100644
+--- a/pkg/pb/subscribe.proto
++++ b/pkg/pb/subscribe.proto
+@@ -12,4 +12,5 @@ message SubscribeRequest {
+ 
+ message SubscribeResponse {
+   string value = 2;
++  string menu_value = 3;
+ }

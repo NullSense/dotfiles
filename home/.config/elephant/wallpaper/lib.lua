@@ -14,8 +14,8 @@ end
 local function run(cmd)
   local p = io.popen(cmd .. " 2>/dev/null")
   local out = p and p:read("*a") or ""
-  if p then p:close() end
-  return out
+  local status = p and p:close()
+  return out, status
 end
 
 -- `wallpaper-crop --query what [--arg arg] [--text text]`, decoded (nil on null/failure).
@@ -27,73 +27,6 @@ end
 
 local function count(n, word)
   return string.format("%d %s%s", n, word, n == 1 and "" or "s")
-end
-
--- ── submenu values ───────────────────────────────────────────────────────────
--- elephant keeps one lastMenuValue per menu and every action (Ctrl+F too) sets it. A
--- menu opened from several parents (wallpaperCollection, wallpaperFits) takes the
--- newest value of its type among them: values are "type|payload\tnonce", the nonce
--- being elephant's CPU time in µs, which grows with every render (each runs Lua).
-local NONCE = string.format("%d", math.floor(os.clock() * 1e6))
-
-local function tagged(kind, v)
-  return kind .. "|" .. v .. "\t" .. NONCE
-end
-
-local function untag(v)
-  local kind, payload = (v or ""):gsub("\t[^\t]*$", ""):match("^(%a)|(.*)$")
-  return kind, payload or ""
-end
-
--- The payload of `menu`'s last value if it has type `kind`, else "".
-function M.picked(menu, kind)
-  local k, payload = untag(lastMenuValue(menu))
-  return k == kind and payload or ""
-end
-
--- The newest value of type `kind` among `parents` (one that changed since this menu
--- last looked; state() = { json of values seen, pick }).
-function M.fresh(parents, kind)
-  local st = state()
-  local seen = (st[1] and st[1] ~= "" and jsonDecode(st[1])) or {}
-  local pick, newest = st[2] or "", -1
-  for _, p in ipairs(parents) do
-    local v = lastMenuValue(p) or ""
-    if v ~= (seen[p] or "") then
-      seen[p] = v
-      local k, payload = untag(v)
-      local n = tonumber(v:match("\t(%d+)$") or "") or 0
-      if k == kind and n > newest then
-        newest, pick = n, payload
-      end
-    end
-  end
-  setState({ jsonEncode(seen), pick })
-  return pick
-end
-
--- ── search order ─────────────────────────────────────────────────────────────
--- The package decides the order; elephant still fuzzy-scores every entry and sorts by
--- score, ties by text. So every hit gets Keywords = { query } (the menus set
--- SearchPriority = { "keywords" }: all hits score the same) and an invisible rank prefix
--- on its text: 5 base-4 digits of zero-width characters, which sort bytewise in UTF-8
--- as U+200B < U+200C < U+200D < U+2060 and render as nothing.
-local ZW = { "\226\128\139", "\226\128\140", "\226\128\141", "\226\129\160" }
-
-local function ranked(entries, query)
-  if not query or query == "" then
-    return entries
-  end
-  for i, e in ipairs(entries) do
-    local s, n = "", i
-    for _ = 1, 5 do
-      s = ZW[n % 4 + 1] .. s
-      n = math.floor(n / 4)
-    end
-    e.Text = s .. e.Text
-    e.Keywords = { query }
-  end
-  return entries
 end
 
 -- ── rows ─────────────────────────────────────────────────────────────────────
@@ -109,7 +42,7 @@ local function submenu_row(text, icon, menu, value, detail)
 end
 
 local function action_row(text, icon, command, detail, value)
-  return { Text = text, Icon = icon, Actions = { activate = command }, Subtext = detail, Value = value }
+  return { Text = text, Icon = icon, Actions = { activate = command }, Subtext = detail, Value = value, ID = value }
 end
 
 local function add_all(entries, items, row)
@@ -141,26 +74,44 @@ local function gallery_row(r, page)
   local tile = art and page.thumbnail_dir .. "/" .. art
   local row
   if r.kind == "painting" then
-    row = submenu_row(r.text, tile, "wallpaperFits", tagged("p", r.ref), r.detail)
+    row = submenu_row(r.text, tile, "wallpaperFits", r.ref, r.detail)
     row.Actions = {
       favorite = CLI .. " --fav " .. M.sh(r.ref),
-      share = "elephant menu wallpaperShare",
     }
+    row.SubMenuActions = { share = "wallpaperShare" }
   elseif r.kind == "collection" then
-    row = submenu_row(r.text, tile, "wallpaperCollection", tagged("c", r.ref), r.detail)
+    row = submenu_row(r.text, tile, "wallpaperCollection", r.ref, r.detail)
   elseif r.kind == "facet" then
     row = submenu_row(r.text, KIND_ICONS[r.ref], "wallpaperFacet", r.ref, r.detail)
   else
     local shortcut = SHORTCUTS[r.ref]
-    local value = shortcut.list and tagged("c", "list\t" .. shortcut.list)
+    local value = shortcut.list and "list\t" .. shortcut.list
     row = submenu_row(r.text, shortcut.icon, shortcut.menu, value, r.detail)
   end
+  row.ID = r.kind .. ":" .. r.ref
   return image(row, art and page.preview_dir .. "/" .. art)
 end
 
+local function picker_result(page, query)
+  local runtime_dir = os.getenv("XDG_RUNTIME_DIR")
+  if runtime_dir and runtime_dir ~= "" then
+    local out, status = run("curl -fsS --noproxy localhost --max-time 1.15 --unix-socket "
+      .. M.sh(runtime_dir .. "/wallpaper-catalog.sock") .. " -G --data-urlencode "
+      .. M.sh("page=" .. page) .. " --data-urlencode " .. M.sh("text=" .. (query or ""))
+      .. " http://localhost/picker")
+    if status == 0 or status == true then
+      local result = jsonDecode(out)
+      if type(result) == "table" and type(result.rows) == "table" then
+        return result
+      end
+    end
+  end
+  return query_catalog("picker", page, query)
+end
+
 local function gallery(page, query)
-  local result = query_catalog("picker", page, query) or {}
-  return ranked(add_all({}, result.rows, function(r) return gallery_row(r, result) end), query)
+  local result = picker_result(page, query) or {}
+  return add_all({}, result.rows, function(r) return gallery_row(r, result) end)
 end
 
 function M.home_entries(query)
@@ -171,21 +122,18 @@ function M.browse_entries(query)
   return gallery("browse", query)
 end
 
-function M.facet_entries(query)
-  return gallery("facet\t" .. (lastMenuValue("wallpaperBrowse") or ""), query)
+function M.facet_entries(query, value)
+  local kind = value or ""
+  return kind ~= "" and gallery("facet\t" .. kind, query) or {}
 end
 
-local COLLECTION_PARENTS = { "wallpaperHome", "wallpaperBrowse", "wallpaperFacet", "omarchyBackgroundSelector" }
-
-function M.collection_entries(query)
-  local spec = M.fresh(COLLECTION_PARENTS, "c")
+function M.collection_entries(query, value)
+  local spec = value or ""
   return spec ~= "" and gallery("shelf\t" .. spec, query) or {}
 end
 
-local PAINTING_PARENTS = { "wallpaperHome", "wallpaperCollection", "omarchyBackgroundSelector" }
-
-function M.fit_entries()
-  local source = M.fresh(PAINTING_PARENTS, "p")
+function M.fit_entries(value)
+  local source = value or ""
   local fits = source ~= "" and query_catalog("fits", source) or nil
   return add_all({}, fits, function(f)
     local command = CLI .. " --set " .. M.sh(f.key) .. " " .. M.sh(source)
@@ -193,8 +141,8 @@ function M.fit_entries()
   end)
 end
 
-function M.share_entries()
-  local source = M.fresh(PAINTING_PARENTS, "p")
+function M.share_entries(value)
+  local source = value or ""
   local choices = source ~= "" and query_catalog("share", source) or nil
   return add_all({}, choices, function(choice)
     local command = CLI .. " --share " .. M.sh(source) .. " --share-preset " .. M.sh(choice.key)
@@ -230,9 +178,10 @@ function M.settings_entries()
   local favourites = s.pool ~= "all"
   local function onoff(b) return b and "On" or "Off" end
   local entries = {}
-  local function add(text, icon, sub, action, choice)
-    local row = choice and submenu_row(text, icon, "wallpaperChoice", tagged("s", choice), sub)
+  local function add(id, text, icon, sub, action, choice)
+    local row = choice and submenu_row(text, icon, "wallpaperChoice", choice, sub)
       or action_row(text, icon, action, sub)
+    row.ID = id
     table.insert(entries, row)
   end
   local at
@@ -242,13 +191,13 @@ function M.settings_entries()
     local usec = t[1] and tonumber(t[1].next)
     at = usec and os.date("%H:%M", math.floor(usec / 1e6)) or nil
   end
-  add("Auto-cycle: " .. onoff(cycling), "media-playlist-repeat-symbolic",
+  add("cycling", "Auto-cycle: " .. onoff(cycling), "media-playlist-repeat-symbolic",
       (cycling and ("every " .. interval .. ", next at " .. (at or "soon")) or ("a new painting every " .. interval))
         .. "  ·  desktop, lock and login stay in sync",
       "systemctl --user " .. (cycling and "disable" or "enable") .. " --now wallpaper-cycle.timer")
-  add("Change every: " .. interval, "alarm-symbolic", "how often auto-cycle shows a new painting",
+  add("interval", "Change every: " .. interval, "alarm-symbolic", "how often auto-cycle shows a new painting",
       nil, "interval")
-  add("Cycle from: " .. (favourites and "Favorites" or "Whole library"), "view-grid-symbolic",
+  add("pool", "Cycle from: " .. (favourites and "Favorites" or "Whole library"), "view-grid-symbolic",
       now.pool_size and count(now.pool_size, "painting"),
       nil, "pool")
   local tod = "pick paintings whose light fits the hour"
@@ -257,29 +206,28 @@ function M.settings_entries()
                         now.fitting, now.pool_size, favourites and "favourites" or "paintings")
       .. (now.time_filters and "" or " (too few, so all are used)")
   end
-  add("Time of day: " .. onoff(s.time_of_day), "weather-clear-night-symbolic", tod,
+  add("time_of_day", "Time of day: " .. onoff(s.time_of_day), "weather-clear-night-symbolic", tod,
       CLI .. " --cycle time-of-day | grep -q '\"time_of_day\": true' && " .. CLI .. " --random; true")
-  add("Spread out: " .. onoff(s.spread), "media-playlist-shuffle-symbolic",
+  add("spread", "Spread out: " .. onoff(s.spread), "media-playlist-shuffle-symbolic",
       now.held_back and string.format("skips paintings too like the last %d shown  ·  %d of %d held back now",
                                       now.recent, now.held_back, now.pool_size)
                     or "skip paintings too like the last 5 shown",
       CLI .. " --cycle spread")
-  add("Theme accent: " .. onoff(s.accent), "color-select-symbolic",
+  add("accent", "Theme accent: " .. onoff(s.accent), "color-select-symbolic",
       "window borders take a colour from the wallpaper (off restores the theme's)",
       CLI .. " --cycle accent")
   local sharpness = (s.settings or {}).view_scale or "auto"
-  add("Preview sharpness: " .. (sharpness == "auto" and "Auto (2× on 4K)" or sharpness .. "×"),
+  add("view_scale", "Preview sharpness: " .. (sharpness == "auto" and "Auto (2× on 4K)" or sharpness .. "×"),
       "zoom-in-symbolic", "thumbnail and preview scale", nil, "view_scale")
-  add("Next painting now", "media-skip-forward-symbolic", "show the next painting from auto-cycle", CLI .. " --random")
-  add("Refresh library", "view-refresh-symbolic", "check ~/Pictures/wallpapers/originals for new paintings",
+  add("next", "Next painting now", "media-skip-forward-symbolic", "show the next painting from auto-cycle", CLI .. " --random")
+  add("refresh", "Refresh library", "view-refresh-symbolic", "check ~/Pictures/wallpapers/originals for new paintings",
       "systemctl --user start --no-block wallpaper-crop.service")
   return entries
 end
 
 -- Choices for the setting picked in Settings: the current one ticked; Enter sets it and
 -- stays (the tick moves). A new pool also shows a painting from it.
-function M.choice_entries()
-  local key = M.picked("wallpaperSettings", "s")
+function M.choice_entries(key)
   local mode = cycle_status()
   local options, current, cmd = {}, nil, nil
   if key == "pool" then
@@ -302,7 +250,7 @@ function M.choice_entries()
     cmd = function(v) return CLI .. " --cycle interval=" .. v end
   end
   return add_all({}, options, function(o)
-    return action_row(o[2], current == o[1] and "object-select-symbolic" or "radio-symbolic", cmd(o[1]), o[3])
+    return action_row(o[2], current == o[1] and "object-select-symbolic" or "radio-symbolic", cmd(o[1]), o[3], o[1])
   end)
 end
 

@@ -6,7 +6,7 @@ NamePretty = "Wallpapers"
 Cache = false
 HideFromProviderlist = true
 FixedOrder = true
-SearchPriority = { "keywords" }
+ProviderOrder = true
 
 local W = dofile(os.getenv("HOME") .. "/.config/elephant/wallpaper/lib.lua")
 
@@ -38,6 +38,7 @@ function GetEntries(query)
           Text = (current == path and "● " or "") .. name,
           Subtext = "theme background" .. (theme and ("  ·  " .. theme) or ""),
           Value = path,
+          ID = "theme:" .. path,
           Icon = path,
           Actions = { activate = "omarchy-theme-bg-set " .. W.sh(path) },
           Preview = path,

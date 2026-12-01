@@ -5,9 +5,10 @@ Parent = "wallpaperHome"
 Cache = false
 HideFromProviderlist = true
 FixedOrder = true
+UseMenuValue = true
 
 local W = dofile(os.getenv("HOME") .. "/.config/elephant/wallpaper/lib.lua")
 
-function GetEntries()
-  return W.fit_entries()
+function GetEntries(_, value)
+  return W.fit_entries(value)
 end

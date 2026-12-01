@@ -1,0 +1,136 @@
+diff --git a/src/data.rs b/src/data.rs
+index 53df42a..9d3720d 100644
+--- a/src/data.rs
++++ b/src/data.rs
+@@ -8,10 +8,10 @@ use crate::protos::generated_proto::subscribe::SubscribeResponse;
+ use crate::providers::PROVIDERS;
+ use crate::state::{
+     get_action_menu_query, get_async_after, get_current_prefix, get_current_set, get_error,
+-    get_prefix_provider, get_provider, get_query, is_actions_menu, is_connected, is_connecting, is_dmenu,
++    get_menu_value, get_prefix_provider, get_provider, get_query, is_actions_menu, is_connected, is_connecting, is_dmenu,
+     is_emergency, is_index, is_service, set_async_after, set_current_prefix, set_error,
+     set_global_provider_actions, set_global_provider_state, set_is_connected, set_is_connecting,
+-    set_is_emergency, set_is_visible, set_prefix_provider, set_provider, set_query,
++    set_is_emergency, set_is_visible, set_prefix_provider, set_provider, set_provider_with_menu_value, set_query,
+ };
+ use crate::ui::window::{
+     apply_provider_placeholders, check_error, handle_changed_items, reset_actions_menu,
+@@ -87,6 +87,7 @@ thread_local! {
+ 
+ struct MenuHistoryEntry {
+     provider: String,
++    menu_value: String,
+     query: String,
+     position: u32,
+ }
+@@ -194,7 +195,7 @@ fn go_back() -> bool {
+     };
+     RESELECT_AFTER_RELOAD.set(Some(entry.position));
+     set_global_provider_actions(None);
+-    set_provider(entry.provider);
++    set_provider_with_menu_value(entry.provider, entry.menu_value);
+     apply_provider_placeholders();
+     set_input_text(&entry.query);
+     true
+@@ -203,19 +204,22 @@ fn go_back() -> bool {
+ /// Forget the navigation history (the window closed).
+ pub fn clear_nav_stack() {
+     NAV_STACK.with(|s| s.borrow_mut().clear());
++    PARENT_PENDING.set(false);
+     HELD_ACTIVATION.with(|h| h.borrow_mut().take());
+ }
+ 
+ /// Elephant switched the provider from `from` to `to`: opening a submenu pushes
+ /// `from`, its query and its position onto the history (a menu may be visited again deeper
+ /// down: card → collection → card). A fallback parent switch pushes nothing.
+-fn navigate(from: String, to: &str) {
++fn navigate(from: String, to: &str, value: &str) {
+     if PARENT_PENDING.take() {
+         return;
+     }
+-    if !from.is_empty() && from != to {
++    let menu_value = get_menu_value();
++    if !from.is_empty() && (from != to || menu_value != value) {
+         let entry = MenuHistoryEntry {
+             provider: from,
++            menu_value,
+             query: get_query(),
+             position: with_window(|w| w.selection.selected()),
+         };
+@@ -502,8 +506,8 @@ fn listen_menus_loop() -> Result<(), Box<dyn std::error::Error>> {
+ 
+                 glib::idle_add_once(move || {
+                     set_global_provider_actions(None);
+-                    navigate(get_provider(), &resp.value);
+-                    set_provider(resp.value);
++                    navigate(get_provider(), &resp.value, &resp.menu_value);
++                    set_provider_with_menu_value(resp.value, resp.menu_value);
+                     apply_provider_placeholders();
+ 
+                     with_window(|w| {
+@@ -731,6 +735,9 @@ fn query(text: &str) {
+ 
+     if !provider.is_empty() {
+         req.providers.push(provider.clone());
++        if provider.starts_with("menus:") {
++            req.menu_value = get_menu_value();
++        }
+     }
+ 
+     if req.providers.is_empty() {
+diff --git a/src/protos/query.proto b/src/protos/query.proto
+index c63f58d..f92e74b 100644
+--- a/src/protos/query.proto
++++ b/src/protos/query.proto
+@@ -9,6 +9,7 @@ message QueryRequest {
+   string query = 2;
+   int32 maxresults = 3;
+   bool exactsearch = 4;
++  string menu_value = 5;
+ }
+ 
+ message QueryResponse {
+diff --git a/src/protos/subscribe.proto b/src/protos/subscribe.proto
+index 84522b0..d87f456 100644
+--- a/src/protos/subscribe.proto
++++ b/src/protos/subscribe.proto
+@@ -12,4 +12,5 @@ message SubscribeRequest {
+ 
+ message SubscribeResponse {
+   string value = 2;
++  string menu_value = 3;
+ }
+diff --git a/src/state/mod.rs b/src/state/mod.rs
+index 2130a79..9e1e765 100644
+--- a/src/state/mod.rs
++++ b/src/state/mod.rs
+@@ -41,6 +41,7 @@ pub struct AppState {
+     initial_placeholder: String,
+     available_themes: HashSet<String>,
+     provider: String,
++    menu_value: String,
+     prefix_provider: String,
+     theme: String,
+     is_service: bool,
+@@ -126,8 +127,20 @@ pub fn get_provider() -> String {
+     STATE.get().unwrap().read().unwrap().provider.clone()
+ }
+ 
++pub fn get_menu_value() -> String {
++    STATE.get().unwrap().read().unwrap().menu_value.clone()
++}
++
+ pub fn set_provider(val: String) {
+-    STATE.get().unwrap().write().unwrap().provider = val.clone();
++    set_provider_with_menu_value(val, String::new());
++}
++
++pub fn set_provider_with_menu_value(provider: String, menu_value: String) {
++    {
++        let mut state = STATE.get().unwrap().write().unwrap();
++        state.provider = provider;
++        state.menu_value = menu_value;
++    }
+     handle_grid_setting();
+ }
+ 

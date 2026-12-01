@@ -75,7 +75,6 @@ The wallpaper theme loads one prepared painting and can show match details,
 catalog time, or the share caption below it. Moving between copy options
 reuses the same preview. The crop menu places choices immediately and loads
 the selected preview in a cancellable subprocess when its file is missing.
-Artwork collections use Walker's built-in three-column result layout.
 
 ## 0010: display category galleries in the preview pane
 
@@ -83,6 +82,8 @@ Category and collection rows carry up to nine prepared member thumbnails. The
 artwork preview places them in a native three-by-three GTK grid. A single
 column of paintings uses horizontal rows and the large painting preview.
 The wallpaper theme opts into selecting a row on pointer motion.
+The keyboard shortcut and Omarchy's Style → Background menu use the same
+theme and display refresh. Style → Background also lists theme backgrounds.
 
 ## Install
 

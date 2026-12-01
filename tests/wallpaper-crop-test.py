@@ -1,12 +1,64 @@
 #!/usr/bin/env python3
-"""wallpaper-crop is a launcher for the `wallpaper` package (~/Programming/wallpaper, whose
-tests hold the library/crop/cycle cases this file used to run). Smoke test: the launcher
-reaches the package CLI and passes arguments through."""
+"""Smoke-test the wallpaper launchers and Elephant's gallery without opening a window."""
+import os
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-LAUNCHER = Path(__file__).resolve().parent.parent / "home/.local/bin/wallpaper-crop"
+HOME_FILES = Path(__file__).resolve().parent.parent / "home"
+BIN = HOME_FILES / ".local/bin"
+LAUNCHER = BIN / "wallpaper-crop"
+
+
+def check_picker_entrypoints() -> None:
+    with TemporaryDirectory() as path:
+        stubs = Path(path)
+        warmup = stubs / "model-warmup"
+        for name, script in {
+            "wallpaper-crop": 'printf "refresh %s\\n" "$*"',
+            "omarchy-launch-walker": 'printf "launch %s\\n" "$*"',
+            "curl": 'touch "$WALLPAPER_PICKER_TEST_WARMUP"; exit 1',
+        }.items():
+            stub = stubs / name
+            stub.write_text(f"#!/bin/sh\n{script}\n")
+            stub.chmod(0o755)
+        env = dict(os.environ, PATH=os.pathsep.join((str(stubs), str(BIN), os.environ["PATH"])),
+                   WALLPAPER_PICKER_TEST_WARMUP=str(warmup))
+        extension = HOME_FILES / ".config/omarchy/extensions/menu.sh"
+        for command, provider in (
+            ([str(BIN / "wallpaper-picker"), "--width", "900"], "wallpaperHome"),
+            (["bash", "-c", 'source "$1"; show_background_menu', "bash", str(extension)],
+             "omarchyBackgroundSelector"),
+        ):
+            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5, check=True)
+            args = " --width 900" if provider == "wallpaperHome" else ""
+            assert result.stdout.splitlines() == [
+                "refresh --refresh-displays",
+                f"launch --minheight 0 --maxheight 720 -m menus:{provider} -t wallpaper{args}",
+            ], result.stdout
+        assert not warmup.exists(), "opening the picker must leave model startup to search"
+
+        tile = stubs / "prepared.jpg"
+        tile.touch()
+        env.pop("XDG_RUNTIME_DIR", None)
+        library = HOME_FILES / ".config/elephant/wallpaper/lib.lua"
+        subprocess.run(["lua", "-", str(library), str(stubs)], env=env, text=True, timeout=5, check=True, input="""
+local picker = dofile(arg[1])
+local dir = arg[2]
+jsonDecode = function()
+  return {
+    grid_dir = dir, thumbnail_dir = dir .. "/thumb", preview_dir = dir .. "/preview",
+    rows = {{kind = "collection", ref = "artist\\tTurner", image_ref = "",
+             text = "Turner", grid_refs = {"prepared.jpg", "missing.jpg"}}},
+  }
+end
+jsonEncode = function(value) return value end
+local row = picker.home_entries("")[1]
+assert(row.PreviewType == "artwork")
+assert(row.Preview.grid[1] == dir .. "/prepared.jpg")
+assert(row.Preview.grid[2] == dir .. "/thumb/missing.jpg")
+""")
 
 
 def main() -> int:
@@ -16,6 +68,7 @@ def main() -> int:
         assert flag in out.stdout, f"{flag} missing from wallpaper-crop --help"
     bad = subprocess.run([str(LAUNCHER), "--no-such-flag"], capture_output=True, text=True, timeout=60)
     assert bad.returncode != 0, "unknown flags must reach the CLI and fail"
+    check_picker_entrypoints()
     print("ok: wallpaper-crop launcher")
     return 0
 

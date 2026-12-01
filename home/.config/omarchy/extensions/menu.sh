@@ -563,6 +563,10 @@ capture_dispose() {
 }
 
 
+show_background_menu() {
+  wallpaper-picker --with-theme-backgrounds
+}
+
 # Wrap upstream go_to_menu: add *voice* and *capture* cases, delegate
 # everything else to the original. Keeps us robust if omarchy adds new
 # top-level menus or changes the existing ones.

@@ -4,13 +4,12 @@
 # (~/.config/hypr/lua/bindings.lua). Menus and keys: ~/.config/elephant/wallpaper/lib.lua;
 # theme ~/.config/walker/themes/wallpaper/; library from `wallpaper-crop`.
 
-# Semantic search embeds the query with Clipstral (llama-swap entry wallpaper-vision,
-# unloaded after 15 idle minutes). Start loading it while the picker opens, so the
-# first described search doesn't wait for the model.
-curl -sf --max-time 60 -H 'content-type: application/json' \
-  -d "{\"query\":\"warm up\",\"vectors\":\"$HOME/Pictures/wallpapers/embeddings.npz\",\"top_k\":1}" \
-  http://127.0.0.1:9292/upstream/wallpaper-vision/v1/rank >/dev/null 2>&1 &
+provider=wallpaperHome
+if [ "${1:-}" = --with-theme-backgrounds ]; then
+  provider=omarchyBackgroundSelector
+  shift
+fi
 
 wallpaper-crop --refresh-displays || exit $?
 
-exec omarchy-launch-walker --minheight 0 --maxheight 720 -m menus:wallpaperHome -t wallpaper "$@"
+exec omarchy-launch-walker --minheight 0 --maxheight 720 -m "menus:$provider" -t wallpaper "$@"

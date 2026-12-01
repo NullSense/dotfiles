@@ -101,7 +101,7 @@ local function gallery_row(r, page, grid_paths)
         local path = page.grid_dir and page.grid_dir .. "/" .. ref
         local file = path and io.open(path, "rb")
         if file then file:close() end
-        grid_paths[ref] = file and path or page.preview_dir .. "/" .. ref
+        grid_paths[ref] = file and path or page.thumbnail_dir .. "/" .. ref
       end
       table.insert(paths, grid_paths[ref])
     end

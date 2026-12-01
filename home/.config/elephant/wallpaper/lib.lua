@@ -80,7 +80,7 @@ local function gallery_row(r, page)
     }
     row.SubMenuActions = { share = "wallpaperShare" }
   elseif r.kind == "collection" then
-    row = submenu_row(r.text, tile, "wallpaperCollection", r.ref, r.detail)
+    row = submenu_row(r.text, KIND_ICONS[r.ref:match("^([^\t]+)")], "wallpaperCollection", r.ref, r.detail)
   elseif r.kind == "facet" then
     row = submenu_row(r.text, KIND_ICONS[r.ref], "wallpaperFacet", r.ref, r.detail)
   else
@@ -89,28 +89,40 @@ local function gallery_row(r, page)
     row = submenu_row(r.text, shortcut.icon, shortcut.menu, value, r.detail)
   end
   row.ID = r.kind .. ":" .. r.ref
-  return image(row, art and page.preview_dir .. "/" .. art)
+  local preview = art and page.preview_dir .. "/" .. art
+  local other_images = r.other_images or {}
+  local matches = r.matches or {}
+  if preview and (#other_images > 0 or #matches > 0 or (r.context and r.context ~= "") or page.search_ms) then
+    local images = { preview }
+    for _, ref in ipairs(other_images) do table.insert(images, page.preview_dir .. "/" .. ref) end
+    row.PreviewType = "artwork"
+    row.Preview = jsonEncode({
+      images = images,
+      context = r.context ~= "" and r.context or r.detail,
+      matches = #matches > 0 and matches or nil,
+      search_ms = page.search_ms,
+    })
+    return row
+  end
+  return image(row, preview)
 end
 
-local function picker_result(page, query)
+local function socket_result(endpoint, key, value, query)
   local runtime_dir = os.getenv("XDG_RUNTIME_DIR")
   if runtime_dir and runtime_dir ~= "" then
     local out, status = run("curl -fsS --noproxy localhost --max-time 1.15 --unix-socket "
       .. M.sh(runtime_dir .. "/wallpaper-catalog.sock") .. " -G --data-urlencode "
-      .. M.sh("page=" .. page) .. " --data-urlencode " .. M.sh("text=" .. (query or ""))
-      .. " http://localhost/picker")
+      .. M.sh(key .. "=" .. value)
+      .. (query and (" --data-urlencode " .. M.sh("text=" .. query)) or "")
+      .. " http://localhost/" .. endpoint)
     if status == 0 or status == true then
-      local result = jsonDecode(out)
-      if type(result) == "table" and type(result.rows) == "table" then
-        return result
-      end
+      return jsonDecode(out)
     end
   end
-  return query_catalog("picker", page, query)
 end
 
 local function gallery(page, query)
-  local result = picker_result(page, query) or {}
+  local result = socket_result("picker", "page", page, query) or query_catalog("picker", page, query) or {}
   return add_all({}, result.rows, function(r) return gallery_row(r, result) end)
 end
 
@@ -134,10 +146,17 @@ end
 
 function M.fit_entries(value)
   local source = value or ""
-  local fits = source ~= "" and query_catalog("fits", source) or nil
+  if source == "" then return {} end
+  local fits = socket_result("fits", "source", source) or query_catalog("fit-choices", source)
   return add_all({}, fits, function(f)
-    local command = CLI .. " --set " .. M.sh(f.key) .. " " .. M.sh(source)
-    return image(action_row(f.label .. (f.selected and "  ✓" or ""), f.tile, command, f.note, f.key), f.preview)
+    local command = "systemd-run --user --no-block --quiet --collect --expand-environment=no -- "
+      .. M.sh(M.home .. "/.local/bin/" .. CLI) .. " --set " .. M.sh(f.key) .. " " .. M.sh(source)
+    local row = action_row(f.label .. (f.selected and "  ✓" or ""),
+      f.tile or "image-x-generic-symbolic", command, f.note, f.key)
+    if f.preview then return image(row, f.preview) end
+    row.PreviewType = "artwork"
+    row.Preview = jsonEncode({ crop = { fit = f.key, source = source } })
+    return row
   end)
 end
 

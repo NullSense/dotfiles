@@ -1,0 +1,318 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 5668ab7..09bfbb0 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2296,6 +2296,7 @@ dependencies = [
+  "protobuf-codegen",
+  "protoc-bin-vendored",
+  "serde",
++ "serde_json",
+  "wayland-backend",
+  "wayland-client",
+  "wayland-scanner",
+diff --git a/Cargo.toml b/Cargo.toml
+index 86f9d87..ed04c5c 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -15,6 +15,7 @@ bitflags = "2"
+ protobuf = "3.7.2"
+ grass = "0.13.4"
+ serde = { version = "1.0.219", features = ["derive"] }
++serde_json = "1.0"
+ chrono = { version = "0.4", features = ["clock"] }
+ config = "0.15.14"
+ dirs = "6.0.0"
+diff --git a/src/preview/mod.rs b/src/preview/mod.rs
+index e043b41..0c4ac50 100644
+--- a/src/preview/mod.rs
++++ b/src/preview/mod.rs
+@@ -5,11 +5,12 @@ use crate::ui::window::get_selected_item;
+ use gtk4::gio::{self, Cancellable};
+ use gtk4::glib::{self, Bytes};
+ use gtk4::{
+-    Box as GtkBox, Builder, ContentFit, Image, Label, Orientation, Picture, PolicyType,
+-    ScrolledWindow, Stack, TextView, Video, WrapMode, gdk_pixbuf, prelude::*,
++    Box as GtkBox, Builder, ContentFit, Grid, Image, Label, Orientation, Overlay, Picture,
++    PolicyType, ScrolledWindow, Stack, TextView, Video, WrapMode, gdk_pixbuf, prelude::*,
+ };
+ use poppler::{Document, Page};
+ use std::cell::RefCell;
++use std::ffi::OsStr;
+ use std::path::Path;
+ use std::process::Command;
+ use std::rc::Rc;
+@@ -25,6 +26,33 @@ pub struct PreviewWidget {
+     preview_area: Stack,
+     current_content: String,
+     pub current_video_cancellable: Rc<RefCell<Option<Cancellable>>>,
++    crop_process: Option<gio::Subprocess>,
++}
++
++#[derive(serde::Deserialize)]
++struct ArtworkPreview {
++    #[serde(default)]
++    images: Vec<String>,
++    #[serde(default)]
++    context: String,
++    #[serde(default)]
++    matches: Vec<String>,
++    search_ms: Option<u64>,
++    crop: Option<CropPreview>,
++}
++
++#[derive(serde::Deserialize)]
++struct CropPreview {
++    fit: String,
++    source: String,
++}
++
++impl Drop for PreviewWidget {
++    fn drop(&mut self) {
++        if let Some(process) = self.crop_process.take() {
++            process.force_exit();
++        }
++    }
+ }
+ 
+ impl UnifiedPreviewHandler {
+@@ -59,10 +87,10 @@ impl UnifiedPreviewHandler {
+         }
+ 
+         // Get or create preview widget
++        let content_key = format!("{}{}{}", item.preview_type, item.preview, item.text);
+         let mut cached_preview = self.cached_preview.borrow_mut();
+         if let Some(existing) = cached_preview.as_ref()
+-            && existing.current_content
+-                != format!("{}{}{}", item.preview_type, item.preview, item.text)
++            && existing.current_content != content_key
+         {
+             *cached_preview = None;
+         }
+@@ -89,6 +117,19 @@ impl UnifiedPreviewHandler {
+                 }
+             }
+             "command" => preview_widget.preview_command(&item.preview),
++            "artwork"
++                if preview_widget
++                    .preview_area
++                    .has_css_class("native-image-preview") =>
++            {
++                if preview_widget.current_content == content_key {
++                    Ok(())
++                } else {
++                    preview_widget.preview_artwork(&item.preview).map(|()| {
++                        preview_widget.current_content = content_key;
++                    })
++                }
++            }
+             _ => {
+                 return;
+             }
+@@ -108,27 +149,19 @@ impl UnifiedPreviewHandler {
+     }
+ }
+ 
+-pub fn handle_preview(item: &Item, preview: &GtkBox, builder: &Builder) {
+-    thread_local! {
+-        static PREVIEW_HANDLER: std::cell::RefCell<UnifiedPreviewHandler> = std::cell::RefCell::new(UnifiedPreviewHandler::new());
+-    }
++thread_local! {
++    static PREVIEW_HANDLER: UnifiedPreviewHandler = UnifiedPreviewHandler::new();
++}
+ 
++pub fn handle_preview(item: &Item, preview: &GtkBox, builder: &Builder) {
+     preview.add_css_class("preview-content");
+     preview.add_css_class(&item.provider);
+ 
+-    PREVIEW_HANDLER.with(|handler| {
+-        handler.borrow().handle(item, preview, builder);
+-    });
++    PREVIEW_HANDLER.with(|handler| handler.handle(item, preview, builder));
+ }
+ 
+ pub fn clear_all_caches() {
+-    thread_local! {
+-        static PREVIEW_HANDLER: std::cell::RefCell<UnifiedPreviewHandler> = std::cell::RefCell::new(UnifiedPreviewHandler::new());
+-    }
+-
+-    PREVIEW_HANDLER.with(|handler| {
+-        handler.borrow().clear_cache();
+-    });
++    PREVIEW_HANDLER.with(UnifiedPreviewHandler::clear_cache);
+ }
+ 
+ impl PreviewWidget {
+@@ -146,6 +179,7 @@ impl PreviewWidget {
+             preview_area,
+             current_content: String::new(),
+             current_video_cancellable: Rc::new(RefCell::new(None)),
++            crop_process: None,
+         })
+     }
+ 
+@@ -159,6 +193,7 @@ impl PreviewWidget {
+             preview_area,
+             current_content: String::new(),
+             current_video_cancellable: Rc::new(RefCell::new(None)),
++            crop_process: None,
+         })
+     }
+ 
+@@ -269,6 +304,139 @@ impl PreviewWidget {
+         Ok(())
+     }
+ 
++    fn preview_artwork(&mut self, value: &str) -> Result<(), Box<dyn std::error::Error>> {
++        let artwork: ArtworkPreview = serde_json::from_str(value)?;
++        if let Some(crop) = artwork.crop {
++            return self.preview_crop(crop);
++        }
++        let paths: Vec<_> = artwork
++            .images
++            .iter()
++            .take(4)
++            .filter(|path| Path::new(path).is_file())
++            .collect();
++        if paths.is_empty() {
++            return Err("Artwork preview has no available images".into());
++        }
++        self.clear_preview();
++        let content = GtkBox::new(Orientation::Vertical, 0);
++        let grid = Grid::builder()
++            .column_homogeneous(true)
++            .row_homogeneous(true)
++            .column_spacing(6)
++            .row_spacing(6)
++            .hexpand(true)
++            .vexpand(true)
++            .build();
++        let columns = if paths.len() > 1 { 2 } else { 1 };
++        let scale = self.preview_area.scale_factor().max(1);
++        for (index, path) in paths.into_iter().enumerate() {
++            let picture = Picture::builder()
++                .can_shrink(true)
++                .content_fit(ContentFit::ScaleDown)
++                .build();
++            let frame = Overlay::builder().hexpand(true).vexpand(true).build();
++            frame.add_overlay(&picture);
++            grid.attach(&frame, index as i32 % columns, index as i32 / columns, 1, 1);
++            let file = gio::File::for_path(path);
++            if columns == 1 {
++                Self::load_prepared_picture(file, picture);
++            } else {
++                glib::spawn_future_local(async move {
++                    if let Ok(stream) = file.read_future(glib::Priority::DEFAULT).await
++                        && let Ok(pixbuf) = gtk4::gdk_pixbuf::Pixbuf::from_stream_at_scale_future(
++                            &stream,
++                            640 * scale,
++                            360 * scale,
++                            true,
++                        )
++                        .await
++                    {
++                        picture.set_paintable(Some(&gtk4::gdk::Texture::for_pixbuf(&pixbuf)));
++                    }
++                });
++            }
++        }
++        content.append(&grid);
++        if !(artwork.context.is_empty()
++            && artwork.matches.is_empty()
++            && artwork.search_ms.is_none())
++        {
++            let footer = GtkBox::new(Orientation::Horizontal, 12);
++            footer.add_css_class("artwork-preview-footer");
++            let text = GtkBox::new(Orientation::Vertical, 3);
++            text.set_hexpand(true);
++            for value in [artwork.context, artwork.matches.join("   ·   ")] {
++                if !value.is_empty() {
++                    let label = Label::new(Some(&value));
++                    label.set_xalign(0.0);
++                    label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
++                    label.set_tooltip_text(Some(&value));
++                    text.append(&label);
++                }
++            }
++            footer.append(&text);
++            if let Some(ms) = artwork.search_ms {
++                let timing = Label::new(Some(&format!("{ms} ms")));
++                timing.add_css_class("artwork-search-timing");
++                timing.set_tooltip_text(Some("Catalog search time, before image display"));
++                timing.set_valign(gtk4::Align::End);
++                footer.append(&timing);
++            }
++            content.append(&footer);
++        }
++        self.preview_area.add_child(&content);
++        self.preview_area.set_visible_child(&content);
++        Ok(())
++    }
++
++    fn preview_crop(&mut self, crop: CropPreview) -> Result<(), Box<dyn std::error::Error>> {
++        let args = ["wallpaper-crop", "--preview-fit", &crop.fit, &crop.source].map(OsStr::new);
++        let process = gio::Subprocess::newv(
++            &args,
++            gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE,
++        )?;
++        self.clear_preview();
++        let picture = Picture::builder()
++            .can_shrink(true)
++            .content_fit(ContentFit::ScaleDown)
++            .build();
++        let spinner = gtk4::Spinner::builder()
++            .halign(gtk4::Align::Center)
++            .valign(gtk4::Align::Center)
++            .spinning(true)
++            .build();
++        let frame = Overlay::new();
++        frame.add_overlay(&picture);
++        frame.add_overlay(&spinner);
++        self.preview_area.add_child(&frame);
++        self.preview_area.set_visible_child(&frame);
++        let output = process.communicate_future(None);
++        self.crop_process = Some(process);
++        glib::spawn_future_local(async move {
++            let result = output.await;
++            spinner.set_visible(false);
++            if let Ok((Some(bytes), _)) = result
++                && let Ok(texture) = gtk4::gdk::Texture::from_bytes(&bytes)
++            {
++                picture.set_paintable(Some(&texture));
++            }
++        });
++        Ok(())
++    }
++
++    fn load_prepared_picture(file: gio::File, picture: Picture) {
++        glib::spawn_future_local(async move {
++            match file.load_bytes_future().await {
++                Ok((bytes, _)) => match gtk4::gdk::Texture::from_bytes(&bytes) {
++                    Ok(texture) => picture.set_paintable(Some(&texture)),
++                    Err(e) => eprintln!("Failed to decode preview: {e}"),
++                },
++                Err(e) => eprintln!("Failed to read preview: {e}"),
++            }
++        });
++    }
++
+     fn clear_preview(&self) {
+         while let Some(child) = self.preview_area.first_child() {
+             if let Some(picture) = child.downcast_ref::<Picture>() {
+@@ -325,16 +493,7 @@ impl PreviewWidget {
+             frame.add_overlay(&picture);
+             self.preview_area.add_child(&frame);
+             self.preview_area.set_visible_child(&frame);
+-            let file = gio::File::for_path(file_path);
+-            glib::spawn_future_local(async move {
+-                match file.load_bytes_future().await {
+-                    Ok((bytes, _)) => match gtk4::gdk::Texture::from_bytes(&bytes) {
+-                        Ok(texture) => picture.set_paintable(Some(&texture)),
+-                        Err(e) => eprintln!("Failed to decode preview: {e}"),
+-                    },
+-                    Err(e) => eprintln!("Failed to read preview: {e}"),
+-                }
+-            });
++            Self::load_prepared_picture(gio::File::for_path(file_path), picture);
+             return Ok(());
+         }
+         picture.set_content_fit(ContentFit::Contain);

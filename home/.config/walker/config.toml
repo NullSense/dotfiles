@@ -114,7 +114,7 @@ provider = "clipboard"
   { action = "menus:open", label = "open", default = true, bind = "Return", after = "Nothing" },
 ]
 "menus:wallpaperFits" = [
-  { action = "activate", label = "apply", default = true, bind = "Return", after = "AsyncReload" },
+  { action = "activate", label = "apply", default = true, bind = "Return", after = "Close" },
 ]
 "menus:wallpaperShare" = [
   { action = "activate", label = "copy", default = true, bind = "Return", after = "Nothing" },

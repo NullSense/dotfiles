@@ -27,6 +27,16 @@
   opacity: 0.65;
 }
 
+.artwork-preview-footer {
+  padding: 8px 12px 4px;
+  font-size: 13px;
+}
+
+.artwork-search-timing {
+  font-size: 11px;
+  opacity: 0.6;
+}
+
 child:selected .item-box.tile {
   box-shadow: inset 3px 0 0 0 @border;
 }

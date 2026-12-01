@@ -74,7 +74,7 @@ local KIND_ICONS = {
   era = "x-office-calendar-symbolic",
 }
 
-local function gallery_row(r, page)
+local function gallery_row(r, page, grid_paths)
   local art = r.image_ref ~= "" and r.image_ref or nil
   local tile = art and page.thumbnail_dir .. "/" .. art
   local row
@@ -97,7 +97,13 @@ local function gallery_row(r, page)
   if r.kind ~= "painting" and r.ref ~= "settings" and r.grid_refs then
     local paths = {}
     for _, ref in ipairs(r.grid_refs) do
-      table.insert(paths, page.thumbnail_dir .. "/" .. ref)
+      if not grid_paths[ref] then
+        local path = page.grid_dir and page.grid_dir .. "/" .. ref
+        local file = path and io.open(path, "rb")
+        if file then file:close() end
+        grid_paths[ref] = file and path or page.preview_dir .. "/" .. ref
+      end
+      table.insert(paths, grid_paths[ref])
     end
     return #paths > 0 and artwork(row, { grid = paths }) or row
   end
@@ -117,7 +123,8 @@ end
 local function socket_result(endpoint, key, value, query)
   local runtime_dir = os.getenv("XDG_RUNTIME_DIR")
   if runtime_dir and runtime_dir ~= "" then
-    local out, status = run("curl -fsS --noproxy localhost --max-time 1.15 --unix-socket "
+    local budget = query and query ~= "" and "2.5" or "1.15"
+    local out, status = run("curl -fsS --noproxy localhost --max-time " .. budget .. " --unix-socket "
       .. M.sh(runtime_dir .. "/wallpaper-catalog.sock") .. " -G --data-urlencode "
       .. M.sh(key .. "=" .. value)
       .. (query and (" --data-urlencode " .. M.sh("text=" .. query)) or "")
@@ -130,7 +137,8 @@ end
 
 local function gallery(page, query)
   local result = socket_result("picker", "page", page, query) or query_catalog("picker", page, query) or {}
-  return add_all({}, result.rows, function(r) return gallery_row(r, result) end)
+  local grid_paths = {}
+  return add_all({}, result.rows, function(r) return gallery_row(r, result, grid_paths) end)
 end
 
 function M.home_entries(query)

@@ -44,6 +44,9 @@ wallpaper-clipstral-vllm service. The text fallback, image tower and DeepGaze lo
       Images are resized by the checkpoint's own processor (native aspect, long side 448);
       text is tokenized as one padded batch. `encoding_format: "base64"` returns
       little-endian float32 bytes like the OpenAI API.
+  POST /tokenize        Pinned text token IDs or pure-image vision patch count.
+  /sift                 Bounded Clipstral serving surface: /tokenize, /v1/models, /v1/embeddings.
+                        Text embeddings refuse inputs over the 1024-position serving bound.
   POST /v1/saliency     DeepGaze MSDB fixation log-density for an image, uniform centre bias.
       {"image": <data URI or base64 PNG>, "window_width_px": float, "screen_width_deg": 32,
        "precision": "tf32" (default) | "fp32" | "fp16" | "bf16"}
@@ -124,7 +127,7 @@ def _device() -> str:
 
 def _load_clipstral(tower: str):
     import torch
-    from transformers import AutoImageProcessor, AutoModel, AutoTokenizer
+    from transformers import AutoModel, AutoTokenizer
 
     dev = _device()
     dtype = torch.bfloat16 if dev == "cuda" else torch.float32
@@ -134,7 +137,6 @@ def _load_clipstral(tower: str):
     result = {"torch": torch, "dev": dev, "dtype": dtype, "model": model}
     if tower == "image":
         del model.text_model
-        result["processor"] = AutoImageProcessor.from_pretrained(CLIPSTRAL_REPO, **kw)
     else:
         del model.vision_model
         result["tok"] = AutoTokenizer.from_pretrained(CLIPSTRAL_REPO, **kw)
@@ -150,6 +152,14 @@ def _load_clipstral_tokenizer():
     return Tokenizer.from_file(tokenizer_path)
 
 
+def _load_clipstral_processor():
+    from transformers import AutoConfig, AutoImageProcessor
+
+    options = {"revision": CLIPSTRAL_REV, "trust_remote_code": True}
+    config = AutoConfig.from_pretrained(CLIPSTRAL_REPO, **options)
+    return AutoImageProcessor.from_pretrained(CLIPSTRAL_REPO, **options), config.patch_size
+
+
 def _load_deepgaze():
     import deepgaze_pytorch
     import torch
@@ -161,6 +171,7 @@ def _load_deepgaze():
 CLIPSTRAL_TEXT_FALLBACK = Lazy(partial(_load_clipstral, "text"))
 CLIPSTRAL_IMAGE = Lazy(partial(_load_clipstral, "image"))
 CLIPSTRAL_TOKENIZER = Lazy(_load_clipstral_tokenizer)
+CLIPSTRAL_PROCESSOR = Lazy(_load_clipstral_processor)
 DEEPGAZE = Lazy(_load_deepgaze)
 
 
@@ -190,21 +201,38 @@ def _native_embed_texts(texts: list[str]) -> tuple[np.ndarray, int]:
         return f.float().cpu().numpy(), int(t.attention_mask.sum())
 
 
-def embed_image(img: Image.Image) -> np.ndarray:
+def _image_input(img: Image.Image):
+    with CLIPSTRAL_PROCESSOR.lock:
+        processor, patch_size = CLIPSTRAL_PROCESSOR.get()
+        pixels, = processor([img])["pixel_values"]
+    height, width = pixels.shape[-2:]
+    return pixels, (height // patch_size) * (width // patch_size)
+
+
+def embed_image(img: Image.Image) -> tuple[np.ndarray, int]:
+    pixels, count = _image_input(img)
     with CLIPSTRAL_IMAGE.lock:
         m = CLIPSTRAL_IMAGE.get()
-        pv = [p.to(m["dev"], m["dtype"]) for p in m["processor"]([img])["pixel_values"]]
         with m["torch"].inference_mode():
-            f = m["model"].get_image_features(pv)
-        return f.float().cpu().numpy()[0]
+            f = m["model"].get_image_features([pixels.to(m["dev"], m["dtype"])])
+        return f.float().cpu().numpy()[0], count
 
 
-def _vllm_text_embeddings(texts: list[str]) -> tuple[np.ndarray, int] | None:
-    """Pool the pinned text tower's first EOS on the local vLLM server."""
+def _text_sequences(texts: list[str], add_special_tokens: bool = True) -> list[list[int]]:
     with CLIPSTRAL_TOKENIZER.lock:
-        tokenizer = CLIPSTRAL_TOKENIZER.get()
-    sequences = [encoded.ids for encoded in tokenizer.encode_batch(texts)]
+        encoded = CLIPSTRAL_TOKENIZER.get().encode_batch(texts, add_special_tokens=add_special_tokens)
+    return [sequence.ids for sequence in encoded]
+
+
+def _vllm_text_embeddings(texts: list[str], *, bounded: bool = False) -> tuple[np.ndarray, int] | None:
+    """Pool the pinned text tower's first EOS on the local vLLM server."""
+    sequences = _text_sequences(texts)
+    if bounded and any(len(ids) > CLIPSTRAL_TEXT_MAX_TOKENS for ids in sequences):
+        raise HTTPException(400, f"text exceeds the {CLIPSTRAL_TEXT_MAX_TOKENS}-token serving limit")
     tokens = [ids[:ids.index(2) + 1] for ids in sequences]  # Match first-EOS pooling.
+    if bounded and tokens != sequences:
+        # The native tower consumes the full input and pools at its first EOS.
+        return None
     if any(len(ids) > CLIPSTRAL_TEXT_MAX_TOKENS for ids in tokens):
         return None
 
@@ -237,30 +265,79 @@ def _vllm_text_embeddings(texts: list[str]) -> tuple[np.ndarray, int] | None:
     return None
 
 
-def embed_texts(texts: list[str]) -> tuple[np.ndarray, int]:
-    result = _vllm_text_embeddings(texts)
+def embed_texts(texts: list[str], *, bounded: bool = False) -> tuple[np.ndarray, int]:
+    result = _vllm_text_embeddings(texts, bounded=bounded)
     return _native_embed_texts(texts) if result is None else result
+
+
+def _check_clipstral_model(body: dict):
+    if "model" in body and body["model"] not in (CLIPSTRAL_ID, CLIPSTRAL_REPO, "clipstral"):
+        raise HTTPException(400, "unknown Clipstral model")
+
+
+def _pure_image(messages):
+    match messages:
+        case [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": str(url)}}]}] if is_image_uri(url):
+            return decode_image(url)
+    raise HTTPException(400, "expected one user image data URI per conversation")
+
+
+@app.post("/tokenize")
+@app.post("/sift/tokenize")
+def tokenize(body: dict):
+    _check_clipstral_model(body)
+    special = body.get("add_special_tokens", False)
+    if not isinstance(special, bool):
+        raise HTTPException(400, "add_special_tokens must be boolean")
+    answer = {"model": CLIPSTRAL_ID, "max_model_len": CLIPSTRAL_TEXT_MAX_TOKENS}
+    if isinstance(body.get("prompt"), str) and "messages" not in body:
+        ids, = _text_sequences([body["prompt"]], special)
+        return {**answer, "count": len(ids), "tokens": ids}
+    if ("messages" in body and "prompt" not in body and not special
+            and body.get("add_generation_prompt", False) is False):
+        _, count = _image_input(_pure_image(body["messages"]))
+        return {**answer, "count": count}
+    raise HTTPException(400, "expected a text prompt or a single unframed user image")
 
 
 @app.post("/v1/embeddings")
 def embeddings(body: dict):
+    return _embeddings(body, bounded=False)
+
+
+@app.post("/sift/v1/embeddings")
+def sift_embeddings(body: dict):
+    _check_clipstral_model(body)
+    return _embeddings(body, bounded=True)
+
+
+def _embeddings(body: dict, *, bounded: bool):
     items: list[tuple[str, object]] = []  # ("text", str) | ("image", PIL)
     inp = body.get("input")
     if isinstance(inp, str):
         inp = [inp]
+    if inp is not None and not isinstance(inp, list):
+        raise HTTPException(400, "input must be a string or a list of strings")
     for s in inp or []:
         if not isinstance(s, str):
             raise HTTPException(400, "input must be strings (token arrays are not supported)")
         items.append(("image", decode_image(s)) if is_image_uri(s) else ("text", s))
-    for msg in body.get("messages") or []:
-        content = msg.get("content")
-        parts = [{"type": "text", "text": content}] if isinstance(content, str) else content or []
-        for part in parts:
-            if part.get("type") == "image_url":
-                url = part["image_url"]["url"] if isinstance(part.get("image_url"), dict) else part.get("image_url")
-                items.append(("image", decode_image(url)))
-            elif part.get("type") == "text" and part.get("text"):
-                items.append(("text", part["text"]))
+    messages = body.get("messages") or []
+    if bounded and messages:
+        if inp is not None or not isinstance(messages, list) or body.get("add_special_tokens", False) is not False:
+            raise HTTPException(400, "expected unframed image conversations")
+        conversations = messages if isinstance(messages[0], list) else [messages]
+        items.extend(("image", _pure_image(conversation)) for conversation in conversations)
+    else:
+        for msg in messages:
+            content = msg.get("content")
+            parts = [{"type": "text", "text": content}] if isinstance(content, str) else content or []
+            for part in parts:
+                if part.get("type") == "image_url":
+                    url = part["image_url"]["url"] if isinstance(part.get("image_url"), dict) else part.get("image_url")
+                    items.append(("image", decode_image(url)))
+                elif part.get("type") == "text" and part.get("text"):
+                    items.append(("text", part["text"]))
     if not items:
         raise HTTPException(400, "nothing to embed: send `input` or `messages`")
 
@@ -268,12 +345,13 @@ def embeddings(body: dict):
     tokens = 0
     texts = [(i, s) for i, (k, s) in enumerate(items) if k == "text"]
     if texts:
-        arr, tokens = embed_texts([s for _, s in texts])
+        arr, tokens = embed_texts([s for _, s in texts], bounded=bounded)
         for (i, _), v in zip(texts, arr):
             vecs[i] = v
     for i, (k, img) in enumerate(items):
         if k == "image":
-            vecs[i] = embed_image(img)
+            vecs[i], count = embed_image(img)
+            tokens += count
     data = []
     for i, v in enumerate(vecs):
         v = v / np.linalg.norm(v)
@@ -391,6 +469,12 @@ def health():
 def models():
     return {"object": "list", "data": [{"id": i, "object": "model", "owned_by": "wallpaper-vision"}
                                        for i in (CLIPSTRAL_ID, SALIENCY_ID)]}
+
+
+@app.get("/sift/v1/models")
+def sift_models():
+    return {"object": "list", "data": [{"id": CLIPSTRAL_ID, "root": CLIPSTRAL_ID, "object": "model",
+                                       "owned_by": "wallpaper-vision", "max_model_len": CLIPSTRAL_TEXT_MAX_TOKENS}]}
 
 
 @app.exception_handler(HTTPException)

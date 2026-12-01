@@ -76,6 +76,11 @@ GTK grid, with metadata, match details and catalog time below. Images load
 asynchronously. The crop menu places its choices immediately and loads a
 missing selected preview from Wallpaper in a cancellable subprocess.
 
+## 0010: preview the caption with the artwork
+
+The share menu shows the complete caption in a wrapping GTK label below
+the prepared painting. Moving between copy options reuses the same preview.
+
 ## Install
 
 Installed as `~/.local/bin/walker` (ahead of `/usr/bin/walker` from walker-bin
@@ -93,7 +98,7 @@ After a walker-bin upgrade, rebuild against the new tag (or delete
              0003-esc-follows-navigation-history 0004-hold-activations-while-querying \
              0005-native-image-preview 0006-load-theme-preview-and-refresh-status \
              0007-share-menu-row-template 0008-pass-menu-value-through-navigation \
-             0009-artwork-previews-and-async-crop; do
+             0009-artwork-previews-and-async-crop 0010-share-artwork-caption; do
       git -C "$root/walker" apply ~/.dotfiles/patches/walker/$p.patch
     done
     CARGO_TARGET_DIR="$root/target" cargo build --release --locked --manifest-path "$root/walker/Cargo.toml"

@@ -18,10 +18,9 @@ local function run(cmd)
   return out, status
 end
 
--- `wallpaper-crop --query what [--arg arg] [--text text]`, decoded (nil on null/failure).
-local function query_catalog(what, arg, text)
-  local out = run(CLI .. " --query " .. what .. (arg and " --arg=" .. M.sh(arg) or "")
-                  .. ((text and text ~= "") and " --text=" .. M.sh(text) or ""))
+-- Fits and Share can use the one-shot command when the catalog socket is down.
+local function query_catalog(what, arg)
+  local out = run(CLI .. " --query " .. what .. " --arg=" .. M.sh(arg))
   return out ~= "" and jsonDecode(out) or nil
 end
 
@@ -132,15 +131,27 @@ local function socket_result(endpoint, key, value, query)
       .. (query and (" --data-urlencode " .. M.sh("text=" .. query)) or "")
       .. " http://localhost/" .. endpoint)
     if status == 0 or status == true then
-      return jsonDecode(out)
+      local ok, result = pcall(jsonDecode, out)
+      if ok and type(result) == "table" then return result end
     end
   end
 end
 
+local function gallery_status(text, detail)
+  return { ID = "gallery:status", Text = text, Subtext = detail, Icon = "dialog-warning-symbolic" }
+end
+
 local function gallery(page, query)
-  local result = socket_result("picker", "page", page, query) or query_catalog("picker", page, query) or {}
+  local result = socket_result("picker", "page", page, query)
+  if not result or type(result.rows) ~= "table" then
+    return { gallery_status("Wallpaper picker unavailable", "The catalog did not respond. Try again shortly.") }
+  end
   local grid_paths = {}
-  return add_all({}, result.rows, function(r) return gallery_row(r, result, grid_paths) end)
+  local rows = add_all({}, result.rows, function(r) return gallery_row(r, result, grid_paths) end)
+  if type(result.search_error) == "string" and result.search_error ~= "" then
+    table.insert(rows, gallery_status("Painting search unavailable", result.search_error))
+  end
+  return rows
 end
 
 function M.home_entries(query)

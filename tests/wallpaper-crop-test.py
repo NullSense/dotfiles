@@ -51,23 +51,51 @@ def check_picker_entrypoints() -> None:
 
         tile = stubs / "prepared.jpg"
         tile.touch()
-        env.pop("XDG_RUNTIME_DIR", None)
         library = HOME_FILES / ".config/elephant/wallpaper/lib.lua"
         subprocess.run(["lua", "-", str(library), str(stubs)], env=env, text=True, timeout=5, check=True, input="""
 local picker = dofile(arg[1])
 local dir = arg[2]
-jsonDecode = function()
-  return {
-    grid_dir = dir, thumbnail_dir = dir .. "/thumb", preview_dir = dir .. "/preview",
-    rows = {{kind = "collection", ref = "artist\\tTurner", image_ref = "",
-             text = "Turner", grid_refs = {"prepared.jpg", "missing.jpg"}}},
-  }
+local result = {
+  grid_dir = dir, thumbnail_dir = dir .. "/thumb", preview_dir = dir .. "/preview",
+  rows = {{kind = "collection", ref = "artist\\tTurner", image_ref = "",
+           text = "Turner", grid_refs = {"prepared.jpg", "missing.jpg"}}},
+}
+local attempts = 0
+local status = true
+local reply = "page"
+io.popen = function(command)
+  assert(command:match("^curl ") and command:find("http://localhost/picker", 1, true), command)
+  attempts = attempts + 1
+  return { read = function() return reply end, close = function() return status end }
+end
+jsonDecode = function(body)
+  assert(body == "page", "invalid catalog reply")
+  return result
 end
 jsonEncode = function(value) return value end
 local row = picker.home_entries("")[1]
+assert(row.Text == "Turner" and row.SubMenu == "wallpaperCollection")
 assert(row.PreviewType == "artwork")
 assert(row.Preview.grid[1] == dir .. "/prepared.jpg")
 assert(row.Preview.grid[2] == dir .. "/preview/missing.jpg")
+
+result.search_error = "Sift is temporarily unavailable"
+local rows = picker.home_entries("Turner")
+assert(#rows == 2 and rows[1].Text == "Turner")
+assert(rows[2].Subtext == result.search_error and rows[2].Actions == nil)
+
+result.rows, result.search_error = {}, nil
+assert(#picker.home_entries("unmatched") == 0)
+
+status = nil
+rows = picker.home_entries("Turner")
+assert(#rows == 1 and rows[1].Text == "Wallpaper picker unavailable")
+assert(rows[1].Actions == nil)
+
+status, reply = true, "invalid JSON"
+rows = picker.home_entries("Turner")
+assert(#rows == 1 and rows[1].Text == "Wallpaper picker unavailable")
+assert(attempts == 5)
 """)
 
 

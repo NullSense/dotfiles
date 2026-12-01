@@ -11,4 +11,8 @@ project="$HOME/Programming/wallpaper"
 if [ -x "$project/.venv/bin/wallpaper" ]; then
   exec "$project/.venv/bin/wallpaper" "$@"
 fi
+# The cancellable picker worker must not start a package sync on hover.
+if [ "${1:-}" = --picker-view ]; then
+  exit 1
+fi
 exec uv run --quiet --project "$project" wallpaper "$@"

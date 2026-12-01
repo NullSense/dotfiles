@@ -101,7 +101,7 @@ local function gallery_row(r, page, grid_paths)
         local path = page.grid_dir and page.grid_dir .. "/" .. ref
         local file = path and io.open(path, "rb")
         if file then file:close() end
-        grid_paths[ref] = file and path or page.thumbnail_dir .. "/" .. ref
+        grid_paths[ref] = file and path or page.preview_dir .. "/" .. ref
       end
       table.insert(paths, grid_paths[ref])
     end
@@ -109,10 +109,12 @@ local function gallery_row(r, page, grid_paths)
   end
   local preview = art and page.preview_dir .. "/" .. art
   local matches = r.matches or {}
-  if preview and (#matches > 0 or (r.context and r.context ~= "") or page.search_ms) then
+  if preview and r.kind == "painting" then
+    local show_details = #matches > 0 or (r.context and r.context ~= "") or page.search_ms
     return artwork(row, {
       image = preview,
-      context = r.context ~= "" and r.context or r.detail,
+      source = r.ref,
+      context = show_details and (r.context ~= "" and r.context or r.detail) or nil,
       matches = #matches > 0 and matches or nil,
       search_ms = page.search_ms,
     })
@@ -177,7 +179,7 @@ function M.share_entries(value)
   local source = value or ""
   if source == "" then return {} end
   local menu = socket_result("share", "source", source) or query_catalog("share-menu", source) or {}
-  local preview = { image = menu.preview, caption = menu.caption }
+  local preview = { image = menu.preview, caption = menu.caption, source = source }
   return add_all({}, menu.options, function(choice)
     local command = CLI .. " --share " .. M.sh(source) .. " --share-preset " .. M.sh(choice.key)
     return artwork(action_row(choice.label, choice.icon, command, choice.detail, choice.key), preview)

@@ -5,4 +5,4 @@ ConditionPathExists=%S/wallpaper/sift-ingest.token
 
 [Service]
 Type=oneshot
-ExecStart=%h/.local/bin/wallpaper-crop --sync-sift
+ExecStart=%h/.local/bin/wallpaper-crop --sync-sift-retry

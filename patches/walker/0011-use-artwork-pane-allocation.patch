@@ -1,0 +1,170 @@
+diff --git a/src/preview/mod.rs b/src/preview/mod.rs
+index d4623ad..dbdebb5 100644
+--- a/src/preview/mod.rs
++++ b/src/preview/mod.rs
+@@ -27,11 +27,13 @@ pub struct PreviewWidget {
+     current_content: String,
+     pub current_video_cancellable: Rc<RefCell<Option<Cancellable>>>,
+     crop_process: Option<gio::Subprocess>,
++    pane_process: Rc<RefCell<Option<gio::Subprocess>>>,
+ }
+ 
+ #[derive(serde::Deserialize)]
+ struct ArtworkPreview {
+     image: Option<String>,
++    source: Option<String>,
+     #[serde(default)]
+     grid: Vec<String>,
+     #[serde(default)]
+@@ -54,6 +56,9 @@ impl Drop for PreviewWidget {
+         if let Some(process) = self.crop_process.take() {
+             process.force_exit();
+         }
++        if let Some(process) = self.pane_process.borrow_mut().take() {
++            process.force_exit();
++        }
+     }
+ }
+ 
+@@ -188,6 +193,7 @@ impl PreviewWidget {
+             current_content: String::new(),
+             current_video_cancellable: Rc::new(RefCell::new(None)),
+             crop_process: None,
++            pane_process: Rc::new(RefCell::new(None)),
+         })
+     }
+ 
+@@ -202,6 +208,7 @@ impl PreviewWidget {
+             current_content: String::new(),
+             current_video_cancellable: Rc::new(RefCell::new(None)),
+             crop_process: None,
++            pane_process: Rc::new(RefCell::new(None)),
+         })
+     }
+ 
+@@ -324,7 +331,7 @@ impl PreviewWidget {
+                 .build();
+             // Reserve all nine cells, including on shelves with fewer than nine works.
+             for index in 0..9 {
+-                let frame = Overlay::builder().hexpand(true).vexpand(true).build();
++                let frame = Self::artwork_frame();
+                 grid.attach(&frame, index % 3, index / 3, 1, 1);
+                 if let Some(path) = artwork.grid.get(index as usize) {
+                     let picture = Picture::builder()
+@@ -354,12 +361,15 @@ impl PreviewWidget {
+         if let Some(path) = image {
+             let picture = Picture::builder()
+                 .can_shrink(true)
+-                .content_fit(ContentFit::ScaleDown)
++                .content_fit(ContentFit::Contain)
+                 .build();
+-            let frame = Overlay::builder().hexpand(true).vexpand(true).build();
++            let frame = Self::artwork_frame();
+             frame.add_overlay(&picture);
+             content.append(&frame);
+-            Self::load_prepared_picture(gio::File::for_path(path), picture);
++            Self::load_prepared_picture(gio::File::for_path(path), picture.clone());
++            if let Some(source) = artwork.source {
++                self.prepare_allocated_picture(&frame, &picture, source, path.to_owned());
++            }
+         }
+         if !(artwork.context.is_empty()
+             && artwork.matches.is_empty()
+@@ -404,6 +414,85 @@ impl PreviewWidget {
+         Ok(())
+     }
+ 
++    fn artwork_frame() -> Overlay {
++        let frame = Overlay::builder().hexpand(true).vexpand(true).build();
++        frame.connect_get_child_position(|frame, child| {
++            let image = child.downcast_ref::<Picture>()?.paintable()?;
++            let scale = frame.native()?.surface()?.scale();
++            let (width, height) = (frame.width(), frame.height());
++            // Sparse caches and larger panes can display a smaller sharp image.
++            let image_width = ((f64::from(image.intrinsic_width()) / scale).floor() as i32)
++                .clamp(1, width.max(1));
++            let image_height = ((f64::from(image.intrinsic_height()) / scale).floor() as i32)
++                .clamp(1, height.max(1));
++            Some(gtk4::gdk::Rectangle::new(
++                (width - image_width) / 2,
++                (height - image_height) / 2,
++                image_width,
++                image_height,
++            ))
++        });
++        frame
++    }
++
++    fn prepare_allocated_picture(
++        &self,
++        frame: &Overlay,
++        picture: &Picture,
++        source: String,
++        prepared: String,
++    ) {
++        let process_slot = Rc::downgrade(&self.pane_process);
++        let picture = picture.downgrade();
++        let previous = RefCell::new(None);
++        frame.add_tick_callback(move |frame, _| {
++            let Some(process_slot) = process_slot.upgrade() else {
++                return glib::ControlFlow::Break;
++            };
++            let Some(surface) = frame.native().and_then(|native| native.surface()) else {
++                return glib::ControlFlow::Continue;
++            };
++            let size = (frame.width(), frame.height(), surface.scale());
++            if size.0 <= 0 || size.1 <= 0 || previous.replace(Some(size)) != Some(size) {
++                return glib::ControlFlow::Continue;
++            }
++            let width = ((f64::from(size.0) * size.2).ceil() as u32).to_string();
++            let height = ((f64::from(size.1) * size.2).ceil() as u32).to_string();
++            let prepared_size = format!("{width}x{height}");
++            if Path::new(&prepared).ancestors().any(|entry| {
++                entry.file_name().and_then(|name| name.to_str()) == Some(prepared_size.as_str())
++                    && entry.parent().and_then(Path::file_name) == Some(OsStr::new(".views"))
++            }) {
++                return glib::ControlFlow::Break;
++            }
++            let args =
++                ["wallpaper-crop", "--picker-view", &width, &height, &source].map(OsStr::new);
++            if let Ok(process) = gio::Subprocess::newv(
++                &args,
++                gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE,
++            ) {
++                let output = process.communicate_future(None);
++                *process_slot.borrow_mut() = Some(process.clone());
++                let process_slot = Rc::downgrade(&process_slot);
++                let picture = picture.clone();
++                glib::spawn_future_local(async move {
++                    let result = output.await;
++                    if let Some(process_slot) = process_slot.upgrade()
++                        && process_slot.borrow().as_ref() == Some(&process)
++                    {
++                        process_slot.borrow_mut().take();
++                        if let (Ok((Some(bytes), _)), Some(picture)) = (result, picture.upgrade())
++                            && let Ok(texture) = gtk4::gdk::Texture::from_bytes(&bytes)
++                        {
++                            picture.set_paintable(Some(&texture));
++                        }
++                    }
++                });
++            }
++            glib::ControlFlow::Break
++        });
++    }
++
+     fn preview_crop(&mut self, crop: CropPreview) -> Result<(), Box<dyn std::error::Error>> {
+         let args = ["wallpaper-crop", "--preview-fit", &crop.fit, &crop.source].map(OsStr::new);
+         let process = gio::Subprocess::newv(
+@@ -443,7 +532,10 @@ impl PreviewWidget {
+         glib::spawn_future_local(async move {
+             match file.load_bytes_future().await {
+                 Ok((bytes, _)) => match gtk4::gdk::Texture::from_bytes(&bytes) {
+-                    Ok(texture) => picture.set_paintable(Some(&texture)),
++                    Ok(texture) if picture.paintable().is_none() => {
++                        picture.set_paintable(Some(&texture));
++                    }
++                    Ok(_) => {}
+                     Err(e) => eprintln!("Failed to decode preview: {e}"),
+                 },
+                 Err(e) => eprintln!("Failed to read preview: {e}"),

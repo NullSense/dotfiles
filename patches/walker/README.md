@@ -85,6 +85,15 @@ The wallpaper theme opts into selecting a row on pointer motion.
 The keyboard shortcut and Omarchy's Style → Background menu use the same
 theme and display refresh. Style → Background also lists theme backgrounds.
 
+## 0011: size artwork to the allocated pane
+
+Walker measures the artwork frame after GTK allocates the footer or caption
+and uses the surface's fractional scale to request physical pixels. It shows
+the prepared preview during that request and cancels the worker when the
+selection changes. The worker reads prepared views without opening originals.
+Gallery cells use the whole-image preview when a grid-sized file is missing.
+Both use the image's aspect ratio and centre it within the available pixels.
+
 ## Install
 
 Installed as `~/.local/bin/walker` (ahead of `/usr/bin/walker` from walker-bin
@@ -102,7 +111,8 @@ After a walker-bin upgrade, rebuild against the new tag (or delete
              0003-esc-follows-navigation-history 0004-hold-activations-while-querying \
              0005-native-image-preview 0006-load-theme-preview-and-refresh-status \
              0007-share-menu-row-template 0008-pass-menu-value-through-navigation \
-             0009-artwork-previews-and-async-crop 0010-native-gallery-preview; do
+             0009-artwork-previews-and-async-crop 0010-native-gallery-preview \
+             0011-use-artwork-pane-allocation; do
       git -C "$root/walker" apply ~/.dotfiles/patches/walker/$p.patch
     done
     CARGO_TARGET_DIR="$root/target" cargo build --release --locked --manifest-path "$root/walker/Cargo.toml"

@@ -1,0 +1,9 @@
+[Unit]
+Description=Sync artwork metadata when the wallpaper library changes
+
+[Path]
+PathChanged=%h/Pictures/wallpapers/index.tsv
+PathChanged=%h/Pictures/wallpapers/palettes.json
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,8 @@
+[Unit]
+Description=Sync the wallpaper artwork metadata projection to Sift
+ConditionPathExists=%S/wallpaper/sift-search.json
+ConditionPathExists=%S/wallpaper/sift-ingest.token
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/wallpaper-crop --sync-sift

@@ -37,7 +37,7 @@ additional_theme_location  = "~/.local/share/omarchy/default/walker/themes/"
 "bookmarks"          = { input = " Bookmark…",          list = "" }
 "archlinuxpkgs"      = { input = " Arch package…",      list = "" }
 # Wallpaper picker keys are defined with the provider actions below.
-"menus:wallpaperHome" = { input = " Search paintings or describe a scene", list = "Nothing matches" }
+"menus:wallpaperHome" = { input = " Search paintings and collections, or describe a scene", list = "Nothing matches" }
 "menus:omarchyBackgroundSelector" = { input = " Search paintings, artists, moods… or describe a scene", list = "Nothing matches" }
 "menus:wallpaperCollection" = { input = " Search these paintings…", list = "No paintings here yet" }
 "menus:wallpaperBrowse" = { input = " Search movements, artists, subjects, moods…", list = "No matching collection" }
@@ -52,6 +52,14 @@ quick_activate = []
 
 [columns]
 symbols = 1
+"menus:wallpaperCollection" = 3
+"menus:wallpaperHome" = 1
+"menus:wallpaperBrowse" = 1
+"menus:wallpaperFacet" = 1
+"menus:wallpaperFits" = 1
+"menus:wallpaperShare" = 1
+"menus:wallpaperSettings" = 1
+"menus:wallpaperChoice" = 1
 
 [providers]
 max_results = 256

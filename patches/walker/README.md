@@ -69,17 +69,13 @@ value. The added protocol fields default to empty with packaged Elephant.
 This patch pairs with the [Elephant patch](../elephant/README.md). Install the
 updated Walker before switching Elephant to its patched release.
 
-## 0009: show collection grids and load crop previews on selection
+## 0009: show artwork details and load crop previews on selection
 
-The wallpaper theme can render up to four prepared paintings in a native
-GTK grid, with metadata, match details and catalog time below. Images load
-asynchronously. The crop menu places its choices immediately and loads a
-missing selected preview from Wallpaper in a cancellable subprocess.
-
-## 0010: preview the caption with the artwork
-
-The share menu shows the complete caption in a wrapping GTK label below
-the prepared painting. Moving between copy options reuses the same preview.
+The wallpaper theme loads one prepared painting and can show match details,
+catalog time, or the share caption below it. Moving between copy options
+reuses the same preview. The crop menu places choices immediately and loads
+the selected preview in a cancellable subprocess when its file is missing.
+Artwork collections use Walker's built-in three-column result layout.
 
 ## Install
 
@@ -98,7 +94,7 @@ After a walker-bin upgrade, rebuild against the new tag (or delete
              0003-esc-follows-navigation-history 0004-hold-activations-while-querying \
              0005-native-image-preview 0006-load-theme-preview-and-refresh-status \
              0007-share-menu-row-template 0008-pass-menu-value-through-navigation \
-             0009-artwork-previews-and-async-crop 0010-share-artwork-caption; do
+             0009-artwork-previews-and-async-crop; do
       git -C "$root/walker" apply ~/.dotfiles/patches/walker/$p.patch
     done
     CARGO_TARGET_DIR="$root/target" cargo build --release --locked --manifest-path "$root/walker/Cargo.toml"

@@ -23,7 +23,7 @@ index 86f9d87..ed04c5c 100644
  config = "0.15.14"
  dirs = "6.0.0"
 diff --git a/src/preview/mod.rs b/src/preview/mod.rs
-index e043b41..0c4ac50 100644
+index e043b41..00eb8d4 100644
 --- a/src/preview/mod.rs
 +++ b/src/preview/mod.rs
 @@ -5,11 +5,12 @@ use crate::ui::window::get_selected_item;
@@ -31,9 +31,8 @@ index e043b41..0c4ac50 100644
  use gtk4::glib::{self, Bytes};
  use gtk4::{
 -    Box as GtkBox, Builder, ContentFit, Image, Label, Orientation, Picture, PolicyType,
--    ScrolledWindow, Stack, TextView, Video, WrapMode, gdk_pixbuf, prelude::*,
-+    Box as GtkBox, Builder, ContentFit, Grid, Image, Label, Orientation, Overlay, Picture,
-+    PolicyType, ScrolledWindow, Stack, TextView, Video, WrapMode, gdk_pixbuf, prelude::*,
++    Box as GtkBox, Builder, ContentFit, Image, Label, Orientation, Overlay, Picture, PolicyType,
+     ScrolledWindow, Stack, TextView, Video, WrapMode, gdk_pixbuf, prelude::*,
  };
  use poppler::{Document, Page};
  use std::cell::RefCell;
@@ -50,14 +49,14 @@ index e043b41..0c4ac50 100644
 +
 +#[derive(serde::Deserialize)]
 +struct ArtworkPreview {
-+    #[serde(default)]
-+    images: Vec<String>,
++    image: Option<String>,
 +    #[serde(default)]
 +    context: String,
 +    #[serde(default)]
 +    matches: Vec<String>,
 +    search_ms: Option<u64>,
 +    crop: Option<CropPreview>,
++    caption: Option<String>,
 +}
 +
 +#[derive(serde::Deserialize)]
@@ -75,11 +74,15 @@ index e043b41..0c4ac50 100644
  }
  
  impl UnifiedPreviewHandler {
-@@ -59,10 +87,10 @@ impl UnifiedPreviewHandler {
+@@ -59,10 +87,14 @@ impl UnifiedPreviewHandler {
          }
  
          // Get or create preview widget
-+        let content_key = format!("{}{}{}", item.preview_type, item.preview, item.text);
++        let content_key = if item.preview_type == "artwork" {
++            format!("artwork{}", item.preview)
++        } else {
++            format!("{}{}{}", item.preview_type, item.preview, item.text)
++        };
          let mut cached_preview = self.cached_preview.borrow_mut();
          if let Some(existing) = cached_preview.as_ref()
 -            && existing.current_content
@@ -88,10 +91,20 @@ index e043b41..0c4ac50 100644
          {
              *cached_preview = None;
          }
-@@ -89,6 +117,19 @@ impl UnifiedPreviewHandler {
+@@ -73,6 +105,7 @@ impl UnifiedPreviewHandler {
+         {
+             *cached_preview = Some(preview_widget);
+         } else if cached_preview.is_none() {
++            preview.set_visible(false);
+             return;
+         }
+ 
+@@ -89,12 +122,26 @@ impl UnifiedPreviewHandler {
                  }
              }
              "command" => preview_widget.preview_command(&item.preview),
+-            _ => {
+-                return;
 +            "artwork"
 +                if preview_widget
 +                    .preview_area
@@ -104,11 +117,18 @@ index e043b41..0c4ac50 100644
 +                        preview_widget.current_content = content_key;
 +                    })
 +                }
-+            }
-             _ => {
-                 return;
              }
-@@ -108,27 +149,19 @@ impl UnifiedPreviewHandler {
++            _ => Err("Unsupported preview type".into()),
+         };
+ 
+         if result.is_err() {
++            preview_widget.clear_preview();
++            *cached_preview = None;
++            preview.set_visible(false);
+             return;
+         }
+ 
+@@ -108,27 +155,19 @@ impl UnifiedPreviewHandler {
      }
  }
  
@@ -142,7 +162,7 @@ index e043b41..0c4ac50 100644
  }
  
  impl PreviewWidget {
-@@ -146,6 +179,7 @@ impl PreviewWidget {
+@@ -146,6 +185,7 @@ impl PreviewWidget {
              preview_area,
              current_content: String::new(),
              current_video_cancellable: Rc::new(RefCell::new(None)),
@@ -150,7 +170,7 @@ index e043b41..0c4ac50 100644
          })
      }
  
-@@ -159,6 +193,7 @@ impl PreviewWidget {
+@@ -159,6 +199,7 @@ impl PreviewWidget {
              preview_area,
              current_content: String::new(),
              current_video_cancellable: Rc::new(RefCell::new(None)),
@@ -158,7 +178,7 @@ index e043b41..0c4ac50 100644
          })
      }
  
-@@ -269,6 +304,139 @@ impl PreviewWidget {
+@@ -269,6 +310,120 @@ impl PreviewWidget {
          Ok(())
      }
  
@@ -167,55 +187,25 @@ index e043b41..0c4ac50 100644
 +        if let Some(crop) = artwork.crop {
 +            return self.preview_crop(crop);
 +        }
-+        let paths: Vec<_> = artwork
-+            .images
-+            .iter()
-+            .take(4)
-+            .filter(|path| Path::new(path).is_file())
-+            .collect();
-+        if paths.is_empty() {
-+            return Err("Artwork preview has no available images".into());
++        let image = artwork
++            .image
++            .as_deref()
++            .filter(|path| Path::new(path).is_file());
++        if image.is_none() && artwork.caption.is_none() {
++            return Err("Artwork preview has no available image".into());
 +        }
 +        self.clear_preview();
 +        let content = GtkBox::new(Orientation::Vertical, 0);
-+        let grid = Grid::builder()
-+            .column_homogeneous(true)
-+            .row_homogeneous(true)
-+            .column_spacing(6)
-+            .row_spacing(6)
-+            .hexpand(true)
-+            .vexpand(true)
-+            .build();
-+        let columns = if paths.len() > 1 { 2 } else { 1 };
-+        let scale = self.preview_area.scale_factor().max(1);
-+        for (index, path) in paths.into_iter().enumerate() {
++        if let Some(path) = image {
 +            let picture = Picture::builder()
 +                .can_shrink(true)
 +                .content_fit(ContentFit::ScaleDown)
 +                .build();
 +            let frame = Overlay::builder().hexpand(true).vexpand(true).build();
 +            frame.add_overlay(&picture);
-+            grid.attach(&frame, index as i32 % columns, index as i32 / columns, 1, 1);
-+            let file = gio::File::for_path(path);
-+            if columns == 1 {
-+                Self::load_prepared_picture(file, picture);
-+            } else {
-+                glib::spawn_future_local(async move {
-+                    if let Ok(stream) = file.read_future(glib::Priority::DEFAULT).await
-+                        && let Ok(pixbuf) = gtk4::gdk_pixbuf::Pixbuf::from_stream_at_scale_future(
-+                            &stream,
-+                            640 * scale,
-+                            360 * scale,
-+                            true,
-+                        )
-+                        .await
-+                    {
-+                        picture.set_paintable(Some(&gtk4::gdk::Texture::for_pixbuf(&pixbuf)));
-+                    }
-+                });
-+            }
++            content.append(&frame);
++            Self::load_prepared_picture(gio::File::for_path(path), picture);
 +        }
-+        content.append(&grid);
 +        if !(artwork.context.is_empty()
 +            && artwork.matches.is_empty()
 +            && artwork.search_ms.is_none())
@@ -242,6 +232,17 @@ index e043b41..0c4ac50 100644
 +                footer.append(&timing);
 +            }
 +            content.append(&footer);
++        }
++        if let Some(caption) = artwork.caption {
++            let label = Label::new(Some(&caption));
++            label.add_css_class("artwork-share-caption");
++            label.set_xalign(0.0);
++            label.set_wrap(true);
++            label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
++            label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
++            label.set_lines(8);
++            label.set_tooltip_text(Some(&caption));
++            content.append(&label);
 +        }
 +        self.preview_area.add_child(&content);
 +        self.preview_area.set_visible_child(&content);
@@ -298,7 +299,7 @@ index e043b41..0c4ac50 100644
      fn clear_preview(&self) {
          while let Some(child) = self.preview_area.first_child() {
              if let Some(picture) = child.downcast_ref::<Picture>() {
-@@ -325,16 +493,7 @@ impl PreviewWidget {
+@@ -325,16 +480,7 @@ impl PreviewWidget {
              frame.add_overlay(&picture);
              self.preview_area.add_child(&frame);
              self.preview_area.set_visible_child(&frame);
@@ -316,3 +317,20 @@ index e043b41..0c4ac50 100644
              return Ok(());
          }
          picture.set_content_fit(ContentFit::Contain);
+diff --git a/src/ui/window.rs b/src/ui/window.rs
+index b4b3344..cd052a8 100644
+--- a/src/ui/window.rs
++++ b/src/ui/window.rs
+@@ -411,10 +411,10 @@ fn setup_window_behavior(ui: &WindowData, app: &Application) {
+         preview.set_visible(false);
+     }
+ 
++    ui.selection.connect_selected_item_notify(|_| handle_preview());
++
+     ui.selection.connect_selection_changed(move |_, _, _| {
+         with_window(|w| {
+-            handle_preview();
+-
+             w.list
+                 .scroll_to(w.selection.selected(), ListScrollFlags::NONE, None);
+ 

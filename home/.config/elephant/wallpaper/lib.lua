@@ -95,13 +95,10 @@ local function gallery_row(r, page)
   end
   row.ID = r.kind .. ":" .. r.ref
   local preview = art and page.preview_dir .. "/" .. art
-  local other_images = r.other_images or {}
   local matches = r.matches or {}
-  if preview and (#other_images > 0 or #matches > 0 or (r.context and r.context ~= "") or page.search_ms) then
-    local images = { preview }
-    for _, ref in ipairs(other_images) do table.insert(images, page.preview_dir .. "/" .. ref) end
+  if preview and (#matches > 0 or (r.context and r.context ~= "") or page.search_ms) then
     return artwork(row, {
-      images = images,
+      image = preview,
       context = r.context ~= "" and r.context or r.detail,
       matches = #matches > 0 and matches or nil,
       search_ms = page.search_ms,
@@ -165,7 +162,7 @@ function M.share_entries(value)
   local source = value or ""
   if source == "" then return {} end
   local menu = socket_result("share", "source", source) or query_catalog("share-menu", source) or {}
-  local preview = { images = menu.preview and { menu.preview } or nil, caption = menu.caption }
+  local preview = { image = menu.preview, caption = menu.caption }
   return add_all({}, menu.options, function(choice)
     local command = CLI .. " --share " .. M.sh(source) .. " --share-preset " .. M.sh(choice.key)
     return artwork(action_row(choice.label, choice.icon, command, choice.detail, choice.key), preview)

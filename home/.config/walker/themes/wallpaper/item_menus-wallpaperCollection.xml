@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<interface>
+  <requires lib="gtk" version="4.0"></requires>
+  <object class="GtkBox" id="ItemBox">
+    <style><class name="item-box"/><class name="artwork-tile"/></style>
+    <property name="orientation">vertical</property>
+    <property name="spacing">4</property>
+    <child>
+      <object class="GtkOverlay" id="ItemPictureSlot">
+        <property name="width-request">126</property>
+        <property name="height-request">71</property>
+        <property name="halign">center</property>
+        <child type="overlay">
+          <object class="GtkPicture" id="ItemImage">
+            <property name="content-fit">contain</property>
+            <property name="can-shrink">true</property>
+          </object>
+        </child>
+      </object>
+    </child>
+    <child>
+      <object class="GtkLabel" id="ItemText">
+        <style><class name="item-text"/></style>
+        <property name="ellipsize">end</property>
+        <property name="single-line-mode">true</property>
+      </object>
+    </child>
+    <child>
+      <object class="GtkLabel" id="ItemSubtext">
+        <style><class name="item-subtext"/></style>
+        <property name="ellipsize">end</property>
+        <property name="single-line-mode">true</property>
+      </object>
+    </child>
+  </object>
+</interface>

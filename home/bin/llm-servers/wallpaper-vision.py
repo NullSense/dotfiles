@@ -30,9 +30,9 @@
 # ///
 """wallpaper-vision — the wallpaper library's vision models behind one HTTP server.
 
-Launched by llama-swap (entry `wallpaper-vision`, wrapper ~/bin/llm-servers/wallpaper-vision);
-wallpaper-crop is its client. Each model loads on its first request, so a caller that only
-embeds never pays for DeepGaze.
+Launched by llama-swap (entry `wallpaper-vision`, wrapper ~/bin/llm-servers/wallpaper-vision).
+Wallpaper-crop is its client. Text embeddings use the checkpoint's text tower served by the
+wallpaper-clipstral-vllm service. The text fallback, image tower and DeepGaze load lazily.
 
   POST /v1/embeddings   Mistral Multimodal Embed 1B ("Clipstral") @4d0e936, 1024-dim, L2-normalised.
       text:   {"input": "..." | ["...", ...]}            one vector per string, in order
@@ -65,10 +65,17 @@ client keeps control of resizing and results match the old in-process code bit f
 from __future__ import annotations
 
 import base64
+import http.client
 import io
+import json
 import os
+import shutil
+import sys
+import tempfile
 import threading
 import time
+from functools import partial
+from pathlib import Path
 
 import numpy as np
 from fastapi import FastAPI, HTTPException
@@ -80,6 +87,9 @@ Image.MAX_IMAGE_PIXELS = None
 CLIPSTRAL_REPO = "mistralai/Mistral-Multimodal-Embed-1B"
 CLIPSTRAL_REV = "4d0e936674cff0439f1727058fcf98fc15066090"
 CLIPSTRAL_ID = f"{CLIPSTRAL_REPO}@{CLIPSTRAL_REV}"
+CLIPSTRAL_DIM = 1024
+CLIPSTRAL_TEXT_PORT = 19619
+CLIPSTRAL_TEXT_MAX_TOKENS = 1024
 SALIENCY_ID = "deepgaze-msdb@c7db17e2d1d7"
 DEVICE = os.environ.get("WALLPAPER_VISION_DEVICE") or None  # cuda when available
 # DeepGaze compute precision when the request names none. MEASURED 2026-11-30 on 16 paintings
@@ -112,26 +122,46 @@ def _device() -> str:
     return DEVICE or ("cuda" if torch.cuda.is_available() else "cpu")
 
 
-def _load_clipstral():
+def _load_clipstral(tower: str):
     import torch
     from transformers import AutoImageProcessor, AutoModel, AutoTokenizer
+
     dev = _device()
     dtype = torch.bfloat16 if dev == "cuda" else torch.float32
-    kw = dict(revision=CLIPSTRAL_REV, trust_remote_code=True)
-    model = AutoModel.from_pretrained(CLIPSTRAL_REPO, dtype=dtype, **kw).eval().to(dev)
-    return dict(torch=torch, dev=dev, dtype=dtype, model=model,
-                processor=AutoImageProcessor.from_pretrained(CLIPSTRAL_REPO, **kw),
-                tok=AutoTokenizer.from_pretrained(CLIPSTRAL_REPO, **kw))
+    kw = {"revision": CLIPSTRAL_REV, "trust_remote_code": True}
+    model = AutoModel.from_pretrained(CLIPSTRAL_REPO, dtype=dtype, **kw).eval()
+    del model.temporal_encoder
+    result = {"torch": torch, "dev": dev, "dtype": dtype, "model": model}
+    if tower == "image":
+        del model.text_model
+        result["processor"] = AutoImageProcessor.from_pretrained(CLIPSTRAL_REPO, **kw)
+    else:
+        del model.vision_model
+        result["tok"] = AutoTokenizer.from_pretrained(CLIPSTRAL_REPO, **kw)
+    model.to(dev)
+    return result
+
+
+def _load_clipstral_tokenizer():
+    from huggingface_hub import hf_hub_download
+    from tokenizers import Tokenizer
+
+    tokenizer_path = hf_hub_download(CLIPSTRAL_REPO, "tokenizer.json", revision=CLIPSTRAL_REV, local_files_only=True)
+    return Tokenizer.from_file(tokenizer_path)
 
 
 def _load_deepgaze():
-    import torch
     import deepgaze_pytorch
+    import torch
+
     dev = _device()
-    return dict(torch=torch, dev=dev, model=deepgaze_pytorch.DeepGazeMSDB(pretrained=True).to(dev).eval())
+    return {"torch": torch, "dev": dev, "model": deepgaze_pytorch.DeepGazeMSDB(pretrained=True).to(dev).eval()}
 
 
-CLIPSTRAL, DEEPGAZE = Lazy(_load_clipstral), Lazy(_load_deepgaze)
+CLIPSTRAL_TEXT_FALLBACK = Lazy(partial(_load_clipstral, "text"))
+CLIPSTRAL_IMAGE = Lazy(partial(_load_clipstral, "image"))
+CLIPSTRAL_TOKENIZER = Lazy(_load_clipstral_tokenizer)
+DEEPGAZE = Lazy(_load_deepgaze)
 
 
 def decode_image(ref: str) -> Image.Image:
@@ -151,22 +181,65 @@ def is_image_uri(s) -> bool:
 
 # ── Clipstral ────────────────────────────────────────────────────────────────
 
-def embed_texts(texts: list[str]) -> tuple[np.ndarray, int]:
-    m = CLIPSTRAL.get()
-    torch = m["torch"]
-    t = m["tok"](texts, padding=True, return_tensors="pt")
-    with torch.inference_mode():
-        f = m["model"].get_text_features(t.input_ids.to(m["dev"]), t.attention_mask.to(m["dev"]))
-    return f.float().cpu().numpy(), int(t.attention_mask.sum())
+def _native_embed_texts(texts: list[str]) -> tuple[np.ndarray, int]:
+    with CLIPSTRAL_TEXT_FALLBACK.lock:
+        m = CLIPSTRAL_TEXT_FALLBACK.get()
+        t = m["tok"](texts, padding=True, return_tensors="pt")
+        with m["torch"].inference_mode():
+            f = m["model"].get_text_features(t.input_ids.to(m["dev"]), t.attention_mask.to(m["dev"]))
+        return f.float().cpu().numpy(), int(t.attention_mask.sum())
 
 
 def embed_image(img: Image.Image) -> np.ndarray:
-    m = CLIPSTRAL.get()
-    torch = m["torch"]
-    pv = [p.to(m["dev"], m["dtype"]) for p in m["processor"]([img])["pixel_values"]]
-    with torch.inference_mode():
-        f = m["model"].get_image_features(pv)
-    return f.float().cpu().numpy()[0]
+    with CLIPSTRAL_IMAGE.lock:
+        m = CLIPSTRAL_IMAGE.get()
+        pv = [p.to(m["dev"], m["dtype"]) for p in m["processor"]([img])["pixel_values"]]
+        with m["torch"].inference_mode():
+            f = m["model"].get_image_features(pv)
+        return f.float().cpu().numpy()[0]
+
+
+def _vllm_text_embeddings(texts: list[str]) -> tuple[np.ndarray, int] | None:
+    """Pool the pinned text tower's first EOS on the local vLLM server."""
+    with CLIPSTRAL_TOKENIZER.lock:
+        tokenizer = CLIPSTRAL_TOKENIZER.get()
+    sequences = [encoded.ids for encoded in tokenizer.encode_batch(texts)]
+    tokens = [ids[:ids.index(2) + 1] for ids in sequences]  # Match first-EOS pooling.
+    if any(len(ids) > CLIPSTRAL_TEXT_MAX_TOKENS for ids in tokens):
+        return None
+
+    connection = http.client.HTTPConnection("127.0.0.1", CLIPSTRAL_TEXT_PORT, timeout=1.0)
+    try:
+        connection.request(
+            "POST", "/v1/embeddings",
+            body=json.dumps({"model": CLIPSTRAL_ID, "input": tokens, "encoding_format": "base64"}),
+            headers={"Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+        if response.status != 200:
+            return None
+        data = json.load(response)
+        if data.get("model") != CLIPSTRAL_ID:
+            return None
+        rows = sorted(data["data"], key=lambda row: row["index"])
+        if [row["index"] for row in rows] != list(range(len(texts))):
+            return None
+        vectors = np.stack([
+            np.frombuffer(base64.b64decode(row["embedding"], validate=True), dtype="<f4") for row in rows
+        ])
+        norms = np.linalg.norm(vectors, axis=1)
+        if vectors.shape == (len(texts), CLIPSTRAL_DIM) and np.all((0.99 < norms) & (norms < 1.01)):
+            return vectors, sum(map(len, sequences))
+    except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return None
+    finally:
+        connection.close()
+    return None
+
+
+def embed_texts(texts: list[str]) -> tuple[np.ndarray, int]:
+    result = _vllm_text_embeddings(texts)
+    return _native_embed_texts(texts) if result is None else result
 
 
 @app.post("/v1/embeddings")
@@ -193,15 +266,14 @@ def embeddings(body: dict):
 
     vecs: list[np.ndarray | None] = [None] * len(items)
     tokens = 0
-    with CLIPSTRAL.lock:
-        texts = [(i, s) for i, (k, s) in enumerate(items) if k == "text"]
-        if texts:  # one padded batch, as the tagger always encoded its prompts
-            arr, tokens = embed_texts([s for _, s in texts])
-            for (i, _), v in zip(texts, arr):
-                vecs[i] = v
-        for i, (k, img) in enumerate(items):
-            if k == "image":
-                vecs[i] = embed_image(img)
+    texts = [(i, s) for i, (k, s) in enumerate(items) if k == "text"]
+    if texts:
+        arr, tokens = embed_texts([s for _, s in texts])
+        for (i, _), v in zip(texts, arr):
+            vecs[i] = v
+    for i, (k, img) in enumerate(items):
+        if k == "image":
+            vecs[i] = embed_image(img)
     data = []
     for i, v in enumerate(vecs):
         v = v / np.linalg.norm(v)
@@ -256,9 +328,9 @@ def rank(body: dict):
             vec = vec[selected]
     if not ids:
         return {"model": CLIPSTRAL_ID, "results": []}
-    with CLIPSTRAL.lock:
-        q, _ = embed_texts([template.replace("{}", query.strip())])
-    q = q[0] / np.linalg.norm(q[0])
+    prompt = template.replace("{}", query.strip())
+    q = embed_texts([prompt])[0][0]
+    q = q / np.linalg.norm(q)
     sims = vec @ q
     order = np.argsort(-sims)[:top_k]
     return {"model": CLIPSTRAL_ID, "results": [{"id": ids[i], "score": round(float(sims[i]), 4)} for i in order]}
@@ -308,8 +380,11 @@ def saliency(body: dict):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "loaded": [n for n, m in
-            (("clipstral", CLIPSTRAL), ("deepgaze", DEEPGAZE)) if m.loaded]}
+    return {"status": "ok", "loaded": [name for name, model in (
+        ("clipstral-text-fallback", CLIPSTRAL_TEXT_FALLBACK),
+        ("clipstral-image", CLIPSTRAL_IMAGE),
+        ("deepgaze", DEEPGAZE),
+    ) if model.loaded]}
 
 
 @app.get("/v1/models")
@@ -324,7 +399,84 @@ def http_error(_, exc: HTTPException):  # OpenAI-shaped errors, like the other b
                         status_code=exc.status_code)
 
 
-if __name__ == "__main__":
+def prepare_clipstral_text_checkpoint(cache: Path) -> Path:
+    """Export the pinned text tower once in vLLM's Llama and Dense pooling layout."""
+    from huggingface_hub import snapshot_download
+    from safetensors.torch import safe_open, save_file
+
+    destination = cache / CLIPSTRAL_REV / "llama-v1"
+    if destination.is_dir():
+        return destination
+    source = Path(snapshot_download(CLIPSTRAL_REPO, revision=CLIPSTRAL_REV, local_files_only=True))
+    config = json.loads((source / "config.json").read_text())
+    hidden = config["text_dim"]
+    heads = config["text_num_attention_heads"]
+    head_dim = config["text_head_dim"]
+    layers = config["text_num_hidden_layers"]
+    if config["projection_dim"] != CLIPSTRAL_DIM or config["eos_token_id"] != 2:
+        raise ValueError(f"Unexpected Clipstral projection or tokenizer in {CLIPSTRAL_ID}")
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="export-", dir=destination.parent) as tmp:
+        staging = Path(tmp) / "model"
+        dense = staging / "2_Dense"
+        dense.mkdir(parents=True)
+        weights = {}
+        with safe_open(source / "model.safetensors", framework="pt", device="cpu") as checkpoint:
+            for name in checkpoint.keys():  # noqa: SIM118 - safe_open exposes keys()
+                if not name.startswith("text_model.") or name == "text_model.text_projection.weight":
+                    continue
+                weight = checkpoint.get_tensor(name)
+                if name.endswith(("q_proj.weight", "k_proj.weight")):
+                    # Interleaved rotary pairs become Llama's split-half rotary rows.
+                    weight = weight.view(heads, head_dim // 2, 2, hidden).transpose(1, 2)
+                    weight = weight.reshape(heads * head_dim, hidden).contiguous()
+                weights["model." + name.removeprefix("text_model.")] = weight
+            projection = checkpoint.get_tensor("text_model.text_projection.weight")
+            if len(weights) != layers * 9 + 2 or projection.shape != (CLIPSTRAL_DIM, hidden):
+                raise ValueError(f"Unexpected Clipstral weights in {CLIPSTRAL_ID}")
+            save_file(weights, staging / "model.safetensors", metadata={"format": "pt", "source_revision": CLIPSTRAL_REV})
+            save_file({"linear.weight": projection}, dense / "model.safetensors", metadata={"format": "pt"})
+        (staging / "config.json").write_text(json.dumps({
+            "architectures": ["LlamaModel"],
+            "model_type": "llama",
+            "hidden_size": hidden,
+            "intermediate_size": config["text_intermediate_size"],
+            "num_hidden_layers": layers,
+            "num_attention_heads": heads,
+            "num_key_value_heads": heads,
+            "head_dim": head_dim,
+            "vocab_size": config["text_vocab_size"],
+            "rms_norm_eps": config["text_norm_eps"],
+            "hidden_act": "silu",
+            "rope_parameters": {"rope_type": "default", "rope_theta": config["text_rope_theta"]},
+            "bos_token_id": 1,
+            "eos_token_id": config["eos_token_id"],
+            "max_position_embeddings": CLIPSTRAL_TEXT_MAX_TOKENS,
+            "dtype": "bfloat16",
+            "tie_word_embeddings": False,
+        }))
+        (staging / "modules.json").write_text(json.dumps([
+            {"idx": 2, "path": "2_Dense", "type": "sentence_transformers.models.Dense"},
+        ]))
+        (dense / "config.json").write_text(json.dumps({
+            "in_features": hidden,
+            "out_features": CLIPSTRAL_DIM,
+            "bias": False,
+        }))
+        for name in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
+            shutil.copyfile(source / name, staging / name)
+        try:
+            staging.rename(destination)
+        except OSError:
+            if not destination.is_dir():
+                raise
+    return destination
+
+
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--prepare-clipstral-text":
+    print(prepare_clipstral_text_checkpoint(Path(sys.argv[2])))
+elif __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "8019")),
                 log_level="warning")

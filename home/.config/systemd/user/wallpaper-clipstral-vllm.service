@@ -1,0 +1,15 @@
+[Unit]
+Description=Wallpaper Clipstral text embeddings (vLLM)
+
+[Service]
+ExecStart=%h/bin/llm-servers/vllm-clipstral-text
+ExecStartPost=%h/bin/llm-servers/vllm-clipstral-text --warm
+ExecStop=-/usr/bin/docker stop --timeout 10 vllm-wallpaper-clipstral-text
+ExecStopPost=-/usr/bin/docker stop --timeout 10 vllm-wallpaper-clipstral-text
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=240
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

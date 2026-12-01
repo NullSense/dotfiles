@@ -6,16 +6,12 @@
 # Server + API contract: wallpaper-vision.py next to this file (PEP 723 script, every
 # dependency pinned by wallpaper-vision.py.lock; `uv lock --script wallpaper-vision.py` to bump).
 #
-# Why a plain uv env and not a container: the models are three research checkpoints with no
-# serving engine (vLLM/Infinity/TEI can't run DeepGaze or RapidOCR, and Clipstral is
-# trust_remote_code), so the server is ~200 lines of FastAPI either way; uv reuses the
-# torch cu128 wheels wallpaper-crop already resolved, and the weights stay in the host caches
-# (~/.cache/huggingface/hub, ~/.cache/torch/hub) with no image to rebuild.
-# One process, not three: a library build needs all three in the same pass, so one cold start
-# and one matrix var; each model still loads lazily on its first request (a text-only
-# embedder caller never loads DeepGaze).
+# The FastAPI process owns image embeddings, saliency and cosine ranking. Clipstral
+# text uses wallpaper-clipstral-vllm.service with a lazy PyTorch fallback. The vision
+# models use pinned uv dependencies and read weights from the host caches.
 #
-# MEASURED 2026-11-30 (RTX 5090, nvidia-smi on this process): 4.1 GB VRAM with both models loaded
+# MEASURED 2026-11-30 (RTX 5090, nvidia-smi on this process): 4.1 GB VRAM with the full Clipstral
+# checkpoint and DeepGaze loaded
 # and idle, 10.6 GB peak during a DeepGaze pass on a 1024-px image; saliency 0.28-0.37 s/image
 # server-side with TF32 matmuls (crop boxes identical to the old in-process fp32 on 22 paintings).
 #

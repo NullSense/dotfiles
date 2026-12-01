@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Clipstral's text tower for wallpaper search and tagging. Keep this local to
+# wallpaper-vision, which owns multimodal embedding, saliency and cosine ranking.
+set -euo pipefail
+
+PORT=19619
+CONTAINER_NAME=vllm-wallpaper-clipstral-text
+VLLM_IMAGE=vllm/vllm-openai@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
+here=$(dirname "$(readlink -f "$0")")
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/wallpaper/clipstral-vllm"
+
+if [[ "${1:-}" == --warm ]]; then
+  # Warm only vLLM during service startup. The wallpaper-vision sidecar remains lazy.
+  exec curl -fs --noproxy 127.0.0.1 --retry 100 --retry-connrefused --retry-delay 2 --retry-max-time 200 --max-time 4 \
+    "http://127.0.0.1:$PORT/v1/embeddings" \
+    -H 'Content-Type: application/json' \
+    --data '{"model":"clipstral-text","input":"a painting of a storm","encoding_format":"base64"}' \
+    -o /dev/null
+fi
+
+export HF_HUB_OFFLINE=1 VLLM_HOST_NET=1 VLLM_HF_CACHE_MODE=none
+model=$(uv run --locked --script "$here/wallpaper-vision.py" --prepare-clipstral-text "$cache")
+revision=$(basename "$(dirname "$model")")
+name="mistralai/Mistral-Multimodal-Embed-1B@$revision"
+
+# shellcheck source=_vllm-common.sh
+source "$here/_vllm-common.sh"
+
+# RTX 5090, short wallpaper queries on the pinned model. Piecewise graphs and
+# 384 MiB KV cache give 83.5/239/496 req/s at concurrency 1/4/16 (warm).
+# vLLM still uses gpu-memory-utilization to check free VRAM before KV allocation.
+exec docker run --rm --pull never --init "${VLLM_GPU_ARGS[@]}" --name "$CONTAINER_NAME" \
+  --memory=8g --memory-swap=8g --shm-size=512m --security-opt no-new-privileges \
+  "${VLLM_MOUNTS[@]}" "${VLLM_ENV[@]}" "${VLLM_ULIMITS[@]}" "${VLLM_NET[@]}" \
+  --mount "type=bind,src=$model,dst=/model,readonly" \
+  "$VLLM_IMAGE" /model \
+  --host 127.0.0.1 --port "$PORT" --served-model-name "$name" clipstral-text \
+  --runner pooling --convert embed --dtype bfloat16 \
+  --max-model-len 1024 --max-num-batched-tokens 1024 --max-num-seqs 16 \
+  --gpu-memory-utilization 0.11 --kv-cache-memory-bytes 402653184 --disable-flashinfer-autotune \
+  --compilation-config '{"cudagraph_mode":"PIECEWISE","cudagraph_capture_sizes":[8,16,24,32,48,64,96,128]}' \
+  --pooler-config '{"seq_pooling_type":"LAST","use_activation":true}'

@@ -94,6 +94,13 @@ local function gallery_row(r, page)
     row = submenu_row(r.text, shortcut.icon, shortcut.menu, value, r.detail)
   end
   row.ID = r.kind .. ":" .. r.ref
+  if r.kind ~= "painting" and r.ref ~= "settings" and r.grid_refs then
+    local paths = {}
+    for _, ref in ipairs(r.grid_refs) do
+      table.insert(paths, page.thumbnail_dir .. "/" .. ref)
+    end
+    return #paths > 0 and artwork(row, { grid = paths }) or row
+  end
   local preview = art and page.preview_dir .. "/" .. art
   local matches = r.matches or {}
   if preview and (#matches > 0 or (r.context and r.context ~= "") or page.search_ms) then

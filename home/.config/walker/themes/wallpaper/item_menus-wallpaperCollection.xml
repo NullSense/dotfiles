@@ -1,35 +1,71 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!-- Compact painting row. The overlay measures the logical slot independently of its texture. -->
 <interface>
   <requires lib="gtk" version="4.0"></requires>
   <object class="GtkBox" id="ItemBox">
-    <style><class name="item-box"/><class name="artwork-tile"/></style>
-    <property name="orientation">vertical</property>
-    <property name="spacing">4</property>
+    <style>
+      <class name="item-box"></class>
+      <class name="tile"></class>
+    </style>
+    <property name="orientation">horizontal</property>
+    <property name="spacing">14</property>
+    <child>
+      <object class="GtkImage" id="ItemSymbolicIcon">
+        <style><class name="item-symbolic-icon"/></style>
+        <property name="visible">false</property>
+        <property name="width-request">40</property>
+        <property name="height-request">34</property>
+        <property name="pixel-size">24</property>
+        <property name="valign">center</property>
+      </object>
+    </child>
     <child>
       <object class="GtkOverlay" id="ItemPictureSlot">
+        <property name="visible">false</property>
         <property name="width-request">126</property>
         <property name="height-request">71</property>
-        <property name="halign">center</property>
+        <property name="halign">start</property>
+        <property name="valign">center</property>
         <child type="overlay">
           <object class="GtkPicture" id="ItemImage">
+            <style><class name="item-image"/></style>
             <property name="content-fit">contain</property>
             <property name="can-shrink">true</property>
+            <property name="width-request">126</property>
+            <property name="height-request">71</property>
           </object>
         </child>
       </object>
     </child>
     <child>
-      <object class="GtkLabel" id="ItemText">
-        <style><class name="item-text"/></style>
-        <property name="ellipsize">end</property>
-        <property name="single-line-mode">true</property>
-      </object>
-    </child>
-    <child>
-      <object class="GtkLabel" id="ItemSubtext">
-        <style><class name="item-subtext"/></style>
-        <property name="ellipsize">end</property>
-        <property name="single-line-mode">true</property>
+      <object class="GtkBox" id="ItemTextBox">
+        <style>
+          <class name="item-text-box"></class>
+        </style>
+        <property name="orientation">vertical</property>
+        <property name="valign">center</property>
+        <property name="hexpand">true</property>
+        <property name="spacing">0</property>
+        <child>
+          <object class="GtkLabel" id="ItemText">
+            <style>
+              <class name="item-text"></class>
+            </style>
+            <property name="xalign">0</property>
+            <property name="ellipsize">end</property>
+            <property name="single-line-mode">true</property>
+          </object>
+        </child>
+        <child>
+          <object class="GtkLabel" id="ItemSubtext">
+            <style>
+              <class name="item-subtext"></class>
+            </style>
+            <property name="xalign">0</property>
+            <property name="ellipsize">end</property>
+            <property name="single-line-mode">true</property>
+          </object>
+        </child>
       </object>
     </child>
   </object>

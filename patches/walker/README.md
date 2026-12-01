@@ -77,6 +77,13 @@ reuses the same preview. The crop menu places choices immediately and loads
 the selected preview in a cancellable subprocess when its file is missing.
 Artwork collections use Walker's built-in three-column result layout.
 
+## 0010: display category galleries in the preview pane
+
+Category and collection rows carry up to nine prepared member thumbnails. The
+artwork preview places them in a native three-by-three GTK grid. A single
+column of paintings uses horizontal rows and the large painting preview.
+The wallpaper theme opts into selecting a row on pointer motion.
+
 ## Install
 
 Installed as `~/.local/bin/walker` (ahead of `/usr/bin/walker` from walker-bin
@@ -94,7 +101,7 @@ After a walker-bin upgrade, rebuild against the new tag (or delete
              0003-esc-follows-navigation-history 0004-hold-activations-while-querying \
              0005-native-image-preview 0006-load-theme-preview-and-refresh-status \
              0007-share-menu-row-template 0008-pass-menu-value-through-navigation \
-             0009-artwork-previews-and-async-crop; do
+             0009-artwork-previews-and-async-crop 0010-native-gallery-preview; do
       git -C "$root/walker" apply ~/.dotfiles/patches/walker/$p.patch
     done
     CARGO_TARGET_DIR="$root/target" cargo build --release --locked --manifest-path "$root/walker/Cargo.toml"

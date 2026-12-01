@@ -1,0 +1,82 @@
+diff --git a/src/preview/mod.rs b/src/preview/mod.rs
+index 00eb8d4..d4623ad 100644
+--- a/src/preview/mod.rs
++++ b/src/preview/mod.rs
+@@ -33,6 +33,8 @@ pub struct PreviewWidget {
+ struct ArtworkPreview {
+     image: Option<String>,
+     #[serde(default)]
++    grid: Vec<String>,
++    #[serde(default)]
+     context: String,
+     #[serde(default)]
+     matches: Vec<String>,
+@@ -312,6 +314,31 @@ impl PreviewWidget {
+ 
+     fn preview_artwork(&mut self, value: &str) -> Result<(), Box<dyn std::error::Error>> {
+         let artwork: ArtworkPreview = serde_json::from_str(value)?;
++        if !artwork.grid.is_empty() {
++            self.clear_preview();
++            let grid = gtk4::Grid::builder()
++                .row_homogeneous(true)
++                .column_homogeneous(true)
++                .row_spacing(8)
++                .column_spacing(8)
++                .build();
++            // Reserve all nine cells, including on shelves with fewer than nine works.
++            for index in 0..9 {
++                let frame = Overlay::builder().hexpand(true).vexpand(true).build();
++                grid.attach(&frame, index % 3, index / 3, 1, 1);
++                if let Some(path) = artwork.grid.get(index as usize) {
++                    let picture = Picture::builder()
++                        .can_shrink(true)
++                        .content_fit(ContentFit::Contain)
++                        .build();
++                    frame.add_overlay(&picture);
++                    Self::load_prepared_picture(gio::File::for_path(path), picture);
++                }
++            }
++            self.preview_area.add_child(&grid);
++            self.preview_area.set_visible_child(&grid);
++            return Ok(());
++        }
+         if let Some(crop) = artwork.crop {
+             return self.preview_crop(crop);
+         }
+diff --git a/src/ui/window.rs b/src/ui/window.rs
+index cd052a8..a2e3e01 100644
+--- a/src/ui/window.rs
++++ b/src/ui/window.rs
+@@ -857,7 +857,11 @@ fn setup_list_behavior(ui: &WindowData) {
+         item.set_child(None::<&gtk4::Widget>);
+     });
+ 
+-    factory.connect_bind(|_, item| {
++    let select_on_motion = ui
++        .builder
++        .object::<gtk4::Widget>("List")
++        .is_some_and(|list| list.has_css_class("select-on-motion"));
++    factory.connect_bind(move |_, item| {
+         let item = item
+             .downcast_ref::<gtk4::ListItem>()
+             .expect("failed casting to ListItem");
+@@ -878,6 +882,19 @@ fn setup_list_behavior(ui: &WindowData) {
+                 }
+             }
+         });
++        if select_on_motion && let Some(row) = item.child() {
++            let item = item.downgrade();
++            let motion = EventControllerMotion::new();
++            motion.connect_motion(move |_, _, _| {
++                if let Some(item) = item.upgrade() {
++                    let position = item.position();
++                    if position != gtk4::INVALID_LIST_POSITION {
++                        with_window(|w| w.selection.set_selected(position));
++                    }
++                }
++            });
++            row.add_controller(motion);
++        }
+     });
+ 
+     ui.list.set_model(Some(&ui.selection));

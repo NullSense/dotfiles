@@ -52,7 +52,7 @@ quick_activate = []
 
 [columns]
 symbols = 1
-"menus:wallpaperCollection" = 3
+"menus:wallpaperCollection" = 1
 "menus:wallpaperHome" = 1
 "menus:wallpaperBrowse" = 1
 "menus:wallpaperFacet" = 1

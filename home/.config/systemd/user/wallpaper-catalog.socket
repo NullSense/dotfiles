@@ -1,0 +1,10 @@
+[Unit]
+Description=Wallpaper launcher catalog socket
+
+[Socket]
+ListenStream=%t/wallpaper-catalog.sock
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

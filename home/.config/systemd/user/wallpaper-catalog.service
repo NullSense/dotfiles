@@ -1,0 +1,6 @@
+[Unit]
+Description=Wallpaper launcher catalog
+
+[Service]
+ExecStart=%h/.local/bin/wallpaper-crop --serve-picker
+Restart=on-failure

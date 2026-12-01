@@ -52,6 +52,7 @@ embeds never pays for DeepGaze.
       The density is exp(log_density) normalised to sum 1 — done by the client in float64.
   POST /v1/rank         text → nearest stored vectors (text-to-image search with Clipstral).
       {"query": "...", "vectors": "/abs/path.npz", "top_k": 50, "template": "a painting of {}"}
+      Optional "sources" restricts search to the supplied source IDs. Unknown IDs are ignored.
       The .npz holds `source` (N,) ids and `vector` (N, D) Clipstral embeddings (wallpaper-crop's
       embeddings.npz); it is loaded once and reloaded when its mtime changes.
       → {"model": ..., "results": [{"id": <source>, "score": <cosine>}, ...]} best first.
@@ -213,11 +214,11 @@ def embeddings(body: dict):
 
 # ── retrieval ────────────────────────────────────────────────────────────────
 
-_STORES: dict[str, tuple[int, list[str], np.ndarray]] = {}
+_STORES: dict[str, tuple[int, list[str], np.ndarray, dict[str, int]]] = {}
 
 
-def stored_vectors(path) -> tuple[list[str], np.ndarray]:
-    """(ids, unit float32 rows) of an embeddings .npz, cached until its mtime changes."""
+def stored_vectors(path) -> tuple[list[str], np.ndarray, dict[str, int]]:
+    """Source IDs, unit float32 vectors and source-to-row lookup, cached by mtime."""
     if not isinstance(path, str) or not path.endswith(".npz"):
         raise HTTPException(400, "vectors must be the path of an .npz file")
     p = os.path.realpath(os.path.expanduser(path))
@@ -230,8 +231,9 @@ def stored_vectors(path) -> tuple[list[str], np.ndarray]:
         with np.load(p) as z:
             ids, vec = z["source"].tolist(), z["vector"].astype(np.float32)
         vec /= np.maximum(np.linalg.norm(vec, axis=1, keepdims=True), 1e-12)
-        hit = _STORES[p] = (mtime, ids, vec)
-    return hit[1], hit[2]
+        rows = {source: row for row, source in enumerate(ids)}
+        hit = _STORES[p] = (mtime, ids, vec, rows)
+    return hit[1], hit[2], hit[3]
 
 
 @app.post("/v1/rank")
@@ -241,7 +243,19 @@ def rank(body: dict):
         raise HTTPException(400, "query must be a non-empty string")
     template = body.get("template") or "{}"
     top_k = max(1, min(int(body.get("top_k", 50)), 1000))
-    ids, vec = stored_vectors(body.get("vectors"))
+    sources = body.get("sources")
+    if "sources" in body and (
+        not isinstance(sources, list) or not all(isinstance(source, str) for source in sources)
+    ):
+        raise HTTPException(400, "sources must be a list of source IDs")
+    ids, vec, rows = stored_vectors(body.get("vectors"))
+    if sources is not None:
+        selected = sorted({rows[source] for source in sources if source in rows})
+        ids = [ids[row] for row in selected]
+        if len(selected) != len(vec):
+            vec = vec[selected]
+    if not ids:
+        return {"model": CLIPSTRAL_ID, "results": []}
     with CLIPSTRAL.lock:
         q, _ = embed_texts([template.replace("{}", query.strip())])
     q = q[0] / np.linalg.norm(q[0])

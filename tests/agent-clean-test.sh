@@ -637,12 +637,18 @@ procs = {
     'dead-session': spawn('bash', 'sleep 300; true', CLAUDE_PID=str(dead.pid)),
     'ended-session': spawn('bash', 'sleep 300; true', CLAUDE_CODE_SESSION_ID='sess-ended'),
     'cleared-session': spawn('bash', 'sleep 300; true', CLAUDE_CODE_SESSION_ID='sess-cleared'),
+    # Regression (2026-12-03): a resumed session reuses its id; its new agent (this test process,
+    # started after the old end record) is live, so its shells must survive later sweeps.
+    'resumed-session': spawn('bash', 'sleep 300; true', CLAUDE_CODE_SESSION_ID='sess-resumed'),
 }
 procs['cargo'] = subprocess.Popen([str(fake_cargo), '300'], cwd=str(gone_wt), start_new_session=True)
 gone_wt.rmdir()
 clean.ENDED_SESSIONS.parent.mkdir(parents=True, exist_ok=True)
-clean.ENDED_SESSIONS.write_text(json.dumps({'session': 'sess-ended', 'reason': 'other'}) + '\n'
-                                + json.dumps({'session': 'sess-cleared', 'reason': 'clear'}) + '\n')
+recorded = time.time()  # after this test's agent (its own process) started: owner predates the end
+clean.ENDED_SESSIONS.write_text(json.dumps({'session': 'sess-ended', 'time': recorded, 'reason': 'other'}) + '\n'
+                                + json.dumps({'session': 'sess-cleared', 'time': recorded, 'reason': 'clear'}) + '\n'
+                                + json.dumps({'session': 'sess-resumed', 'time': recorded - 86400, 'reason': 'other'}) + '\n'
+                                + json.dumps({'session': 'sess-resumed', 'time': recorded - 3*86400, 'reason': 'other'}) + '\n')
 sids = {p.pid for p in procs.values()}
 real_table, real_uptime = host_process_table, clean.uptime
 # Never touch the host: the sweep sees only this test's sessions.
@@ -650,6 +656,7 @@ clean.process_table = lambda: {pid: info for pid, info in real_table().items() i
 def listed(output):
     return {name for name, p in procs.items() if f'would reap pid {p.pid} ' in output}
 try:
+    assert clean.ended_sessions()['sess-resumed'] == recorded - 86400, 'latest end record must win'
     clean.PROCESS_EXCLUDE.parent.mkdir(parents=True)
     clean.PROCESS_EXCLUDE.write_text('# test\noracle\n')
     code, output = run_quiet('--dry-run', 'sweep', '--processes')
@@ -683,5 +690,5 @@ finally:
         if p.poll() is None:
             os.killpg(p.pid, signal.SIGKILL)
             p.wait()
-print('PASS: process sweep reaps only aged agent polling loops, ended-session shells and orphaned worktree cargo; oracle (config or default), non-loop, live and cleared sessions kept; dry-run signals nothing; removing the exclusion lists oracle; reaps logged')
+print('PASS: process sweep reaps only aged agent polling loops, ended-session shells and orphaned worktree cargo; oracle (config or default), non-loop, live, cleared and resumed (owner started after the end record) sessions kept; dry-run signals nothing; removing the exclusion lists oracle; reaps logged')
 PY

@@ -1317,8 +1317,13 @@ def agent_shell_kind(table, info):
 
 
 def ended_sessions():
-    """Session ids whose SessionEnd the hook recorded (a /clear keeps the process; not counted)."""
-    ended = set()
+    """Session id -> wall-clock time of its latest recorded SessionEnd (a /clear keeps the process;
+    not counted). A record or marker without a time is no evidence of when the session ended."""
+    ended = {}
+    def record_end(session, when):
+        if isinstance(session, str) and session and isinstance(when, (int, float)) \
+                and not isinstance(when, bool):
+            ended[session] = max(ended.get(session, when), when)
     try:
         lines = ENDED_SESSIONS.read_text().splitlines()
     except OSError:
@@ -1328,22 +1333,44 @@ def ended_sessions():
             record = json.loads(line)
         except ValueError:
             continue
-        if isinstance(record, dict) and isinstance(record.get("session"), str) \
-                and record.get("reason") != "clear":
-            ended.add(record["session"])
+        if isinstance(record, dict) and record.get("reason") != "clear":
+            record_end(record.get("session"), record.get("time"))
     for _, marker in claimed_roots():
-        if marker.get("ended") is not None and marker.get("agent_id") is None \
-                and marker.get("session_id"):
-            ended.add(marker["session_id"])
+        if marker.get("agent_id") is None:
+            record_end(marker.get("session_id"), marker.get("ended"))
     return ended
 
 
+def boot_time():
+    """Wall-clock boot time (btime in /proc/stat), or None."""
+    try:
+        for line in Path("/proc/stat").read_text().splitlines():
+            if line.startswith("btime "):
+                return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def proc_started_at(pid):
+    """Wall-clock start time of `pid`, or None when it is gone or the boot time is unknown."""
+    start, boot = proc_start(pid), boot_time()
+    if start is None or boot is None:
+        return None
+    return boot + start / os.sysconf("SC_CLK_TCK")
+
+
 def session_ended(table, info, kind, ended):
-    """The agent that owns this shell is gone, or recorded its SessionEnd."""
+    """The agent that owns this shell is gone, or recorded its SessionEnd. An end record covers only
+    the agent incarnation that existed when it was written: a resumed session reuses its id, and its
+    new agent (started after the record) still owns its shells."""
     env = proc_environ(info["pid"])
-    if env.get("CLAUDE_CODE_SESSION_ID") in ended:
-        return "session ended (SessionEnd recorded)"
     owner = env.get("CLAUDE_PID", "")
+    session = env.get("CLAUDE_CODE_SESSION_ID")
+    if session in ended:
+        started = proc_started_at(int(owner)) if owner.isdigit() else None
+        if started is None or started <= ended[session]:
+            return "session ended (SessionEnd recorded)"
     if kind == "claude" and owner.isdigit():
         start = proc_start(int(owner))
         if start is None or start > info["start"]:

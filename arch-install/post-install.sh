@@ -77,6 +77,17 @@ sudo sed -i \
   -e 's/^NUMBER_LIMIT=.*/NUMBER_LIMIT="20"/' \
   /etc/snapper/configs/root || true
 
+# /home keeps 12 hourly + 3 daily snapshots so agent state under
+# ~/.local/state and repo worktrees survive an accidental delete for a day.
+# FREE_LIMIT 0.25 kept pruning to one snapshot on a mostly full disk.
+# ~/.cache is its own subvolume and is never snapshotted: durable or paid
+# artifacts (LLM judgments, gold labels, bench outputs) belong under
+# ~/.local/state or in a repo, never in a cache or scratch directory.
+if [ -f /etc/snapper/configs/home ]; then
+  sudo snapper -c home set-config TIMELINE_LIMIT_HOURLY=12 \
+    TIMELINE_LIMIT_DAILY=3 FREE_LIMIT=0.1 || true
+fi
+
 # Do not schedule automatic Btrfs balances. A balance is an exclusive,
 # resource-intensive operation and can prevent the Btrfs swapfile from being
 # activated during boot. Keep scrub/SMART maintenance automatic; run a

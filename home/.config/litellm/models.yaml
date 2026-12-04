@@ -8,23 +8,27 @@
 model_list:
   # ── embeddings (sift, oracle) — local always ──────────────────────────────────
 - model_name: embed-lfm
+  # 2026-12-04 (owner: "switch all to Nemotron"): this legacy name now routes to the shared
+  # Nemotron-3-Embed-1B instead of LFM2.5-Embedding-350M. Width changed 1024 -> 2048; no stored
+  # index depended on it (callers: tool-embed alias, Perplexica on-the-fly search embeddings).
+  # The llama-swap lfm2-embed-350m entry stays defined but nothing routes to it.
   litellm_params:
-    model: openai/embed-lfm                 # → llama-swap alias embed-lfm (LFM2.5-Embedding-350M, CPU)
+    model: openai/nemotron-embed-1b         # → llama-swap nemotron-embed-1b (vLLM /v1/embeddings)
     api_base: http://127.0.0.1:9292/v1
     api_key: "none"
     input_cost_per_token: 0
     output_cost_per_token: 0
-    tags: ["embedding", "local", "lfm2", "multilingual"]
+    tags: ["embedding", "local", "nvidia", "nvfp4", "legacy-name"]
   model_info:
-    engine: "llama.cpp"
-    hf_repo: "LiquidAI/LFM2.5-Embedding-350M-GGUF"
+    engine: "vllm"
+    hf_repo: "nvidia/Nemotron-3-Embed-1B-NVFP4"
     mode: embedding
-    max_input_tokens: 512
+    max_input_tokens: 8192
     metadata:
-      display_name: "Embed-LFM · LFM2.5-Embedding-350M (CPU, 1024-dim)"
-      backend: "llama.cpp CUDA (RTX 5090) · LFM2.5-Embedding-350M-GGUF Q8_0, ~0.4 GB VRAM"
-      role: "MCP tool semantic filter + fast multilingual embed (alias: tool-embed)"
-      source_url: https://huggingface.co/LiquidAI/LFM2.5-Embedding-350M
+      display_name: "Embed-LFM (legacy name) · Nemotron-3-Embed-1B NVFP4 (local, 2048-dim)"
+      backend: "vLLM CUDA (RTX 5090) · Nemotron-3-Embed-1B NVFP4, 2048-dim"
+      role: "legacy name kept for old callers; same model as embed / embed-nemotron. ⚠ callers should prefix 'query: '/'passage: '"
+      source_url: https://huggingface.co/nvidia/Nemotron-3-Embed-1B-NVFP4
 - model_name: embed
   litellm_params:
     model: openai/nemotron-embed-1b        # embeddings dialect — keep openai/ (llamafile provider is chat-only)
@@ -54,25 +58,6 @@ model_list:
       tags: ["embedding", "local", "shared", "nvidia", "nvfp4"]
       source_url: https://huggingface.co/nvidia/Nemotron-3-Embed-1B-NVFP4
 
-  # ── Infinity models (via llama-swap :9292/v1 — see llama-swap config, f2llm-embed/bge-rerank) ──
-- model_name: embed-legal
-  litellm_params:
-    model: openai/embed-legal               # → llama-swap f2llm-embed (Infinity, /v1/embeddings)
-    api_base: http://127.0.0.1:9292/v1
-    api_key: "none"
-    input_cost_per_token: 0
-    output_cost_per_token: 0
-    tags: ["embedding", "local", "legal", "infinity"]
-  model_info:
-    engine: "infinity"
-    hf_repo: "codefuse-ai/F2LLM-v2-1.7B"
-    mode: embedding
-    max_input_tokens: 8192
-    metadata:
-      display_name: "Embed-Legal · F2LLM-v2-1.7B (Infinity, 2048-dim)"
-      backend: "Infinity (native uv, RTX 5090 CUDA) via llama-swap · fp16, batch 128 (254 texts/s benchmarked)"
-      role: "legalkb embedder; future sift legalkb-tenant embedding (2048-dim ⇒ separate sift vector-config, never interchangeable with 2560-dim `embed`)"
-      source_url: https://huggingface.co/codefuse-ai/F2LLM-v2-1.7B
 # ── NVIDIA Nemotron retrieval pair (2026-07-22) — sift embed+rerank candidates, vLLM v0.25 ──
 - model_name: embed-nemotron
   litellm_params:
@@ -1201,7 +1186,7 @@ router_settings:
       model: "rerank-nemotron"
       hidden: true
     "tool-embed":
-      model: "embed-lfm"           # back-compat alias for the MCP tool-search embedder
+      model: "embed-nemotron"      # back-compat alias for the MCP tool-search embedder (lfm2 → Nemotron 2026-12-04)
       hidden: true
     # capability shortcuts (hidden; convenience names → best model for that capability).
     # NOTE: these are MODEL shortcuts. TASK names (summarize/rewrite/extract) are dotprompt

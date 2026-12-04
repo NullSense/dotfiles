@@ -101,6 +101,10 @@ Changing a shared service for a comparison requires an agreed maintenance window
   `${XDG_CACHE_HOME:-$HOME/.cache}/agent-tmp/<project-or-agent>/`. Set each child’s `TMPDIR` and
   relevant tool build/output roots there before launch; verify the filesystem, since a cache path
   or `TMPDIR` may itself be RAM-backed.
+- Paid or irreproducible outputs (LLM judgments, gold labels, bench predictions, receipts, research
+  exports) never live in a session scratchpad, `~/.cache`, or `/tmp`: `~/.cache` is its own Btrfs
+  subvolume that snapper never snapshots. Write them straight to `~/.local/state/<project>/…`
+  (snapshotted with `/home`) or commit them into the repo, and brief sub-agents the same way.
 - Use `/tmp`, tmpfs/ramfs, and runtime directories only for small, short-lived scratch, sockets, or
   control metadata—not bulk data. Keep fixture/build data on disk even when a Unix socket needs
   a short path. One exception: a disposable test database cluster may run on the bounded tmpfs its

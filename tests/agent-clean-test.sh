@@ -33,6 +33,17 @@ def rejected(path):
         try: clean.allowed_path(str(path))
         except SystemExit as error: assert error.code == 2
         else: raise AssertionError('Allowed unsafe path: '+str(path))
+# A Claude session dir, its scratchpad and harness dirs are shared: never removable wholesale.
+clean.CLAUDE_TMP = home/'.cache/claude-tmp'
+clean.TMP_ROOTS = clean.TMP_ROOTS + [clean.CLAUDE_TMP]
+session = clean.CLAUDE_TMP/'claude-1000'/'-proj'/'0000-session'
+(session/'scratchpad'/'probe').mkdir(parents=True)
+(session/'tasks').mkdir(parents=True)
+for unsafe in (clean.CLAUDE_TMP/'claude-1000', clean.CLAUDE_TMP/'claude-1000'/'-proj', session,
+               session/'scratchpad', session/'tasks', session/'tasks'/'a.output'):
+    rejected(unsafe)
+assert clean.allowed_path(str(session/'scratchpad'/'probe')) == session/'scratchpad'/'probe'
+clean.TMP_ROOTS = clean.TMP_ROOTS[:-1]
 for root in clean.BYTECODE_ROOTS:
     cache = root/'__pycache__'
     cache.mkdir(parents=True)

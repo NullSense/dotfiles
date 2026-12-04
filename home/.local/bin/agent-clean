@@ -113,6 +113,7 @@ from pathlib import Path
 
 HOME = Path.home()
 TMP_ROOTS = [HOME / ".cache/agent-tmp", HOME / ".cache/claude-tmp", HOME / ".cache/sift-la"]
+CLAUDE_TMP = HOME / ".cache/claude-tmp"
 WORKTREES = HOME / "Programming/.sift-worktrees"
 # Claude Code agent worktrees live inside each checkout: ~/Programming/<repo>/.claude/worktrees/<name>/.
 PROGRAMMING = HOME / "Programming"
@@ -251,11 +252,30 @@ def worktree_roots():
     return roots
 
 
+def claude_session_refusal(real):
+    """Claude Code lays out claude-tmp/<uid>/<project>/<session>/{scratchpad,tasks,…}.
+
+    The session directory, its scratchpad and its harness directories are shared by the lead
+    and every sub-agent (and outlive a resume), so no agent may remove them wholesale: only a
+    named path inside the scratchpad is removable. A sub-agent once removed the whole scratchpad
+    as "its" cleanup and took paid judge data with it (2026-12-04).
+    """
+    if CLAUDE_TMP not in real.parents:
+        return None
+    parts = real.relative_to(CLAUDE_TMP).parts
+    if len(parts) >= 5 and parts[3] == "scratchpad":
+        return None
+    return ("a Claude session directory, its scratchpad or its harness directories are shared "
+            "by every agent of the session; name a path inside the scratchpad instead")
+
+
 def allowed_path(raw, gc=False):
     p = Path(os.path.abspath(os.path.expanduser(raw)))
     # Resolve the parent, never the final component: a symlink is removed as a link and never
     # followed, and `..`/symlinked parents cannot escape the roots.
     real = Path(os.path.realpath(p.parent)) / p.name
+    if (reason := claude_session_refusal(real)) is not None:
+        fail(f"refused: {raw}: {reason}")
     if any(root in real.parents for root in TMP_ROOTS):
         return real
     # Strictly below a project cache root made by `agent-clean register` (target seeds, pre-commit

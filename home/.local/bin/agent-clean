@@ -114,6 +114,8 @@ from pathlib import Path
 HOME = Path.home()
 TMP_ROOTS = [HOME / ".cache/agent-tmp", HOME / ".cache/claude-tmp", HOME / ".cache/sift-la"]
 CLAUDE_TMP = HOME / ".cache/claude-tmp"
+# Snapper config over the CLAUDE_TMP subvolume (ALLOW_USERS includes the owner, so no sudo).
+CLAUDE_TMP_SNAPPER = "claude-tmp"
 WORKTREES = HOME / "Programming/.sift-worktrees"
 # Claude Code agent worktrees live inside each checkout: ~/Programming/<repo>/.claude/worktrees/<name>/.
 PROGRAMMING = HOME / "Programming"
@@ -252,30 +254,11 @@ def worktree_roots():
     return roots
 
 
-def claude_session_refusal(real):
-    """Claude Code lays out claude-tmp/<uid>/<project>/<session>/{scratchpad,tasks,…}.
-
-    The session directory, its scratchpad and its harness directories are shared by the lead
-    and every sub-agent (and outlive a resume), so no agent may remove them wholesale: only a
-    named path inside the scratchpad is removable. A sub-agent once removed the whole scratchpad
-    as "its" cleanup and took paid judge data with it (2026-12-04).
-    """
-    if CLAUDE_TMP not in real.parents:
-        return None
-    parts = real.relative_to(CLAUDE_TMP).parts
-    if len(parts) >= 5 and parts[3] == "scratchpad":
-        return None
-    return ("a Claude session directory, its scratchpad or its harness directories are shared "
-            "by every agent of the session; name a path inside the scratchpad instead")
-
-
 def allowed_path(raw, gc=False):
     p = Path(os.path.abspath(os.path.expanduser(raw)))
     # Resolve the parent, never the final component: a symlink is removed as a link and never
     # followed, and `..`/symlinked parents cannot escape the roots.
     real = Path(os.path.realpath(p.parent)) / p.name
-    if (reason := claude_session_refusal(real)) is not None:
-        fail(f"refused: {raw}: {reason}")
     if any(root in real.parents for root in TMP_ROOTS):
         return real
     # Strictly below a project cache root made by `agent-clean register` (target seeds, pre-commit
@@ -586,9 +569,47 @@ def remove_one(path, dry):
     return size
 
 
+def _note(message):
+    """One timestamped line in the agent-clean log; logging never fails a removal."""
+    try:
+        with open_log() as handle:
+            handle.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}\n")
+    except OSError:
+        pass
+
+
+def snapshot_claude_tmp(paths, dry):
+    """Take one snapper snapshot of the Claude scratch subvolume before removing anything in it.
+
+    A session scratchpad is shared by the lead and every sub-agent, so a removal there can take
+    another agent's work; the snapshot keeps it restorable (`snapper -c claude-tmp list`). Returns
+    the snapshot number, or None when nothing under CLAUDE_TMP is removed, on a dry run, or when
+    the config is absent (logged, never fatal).
+    """
+    targets = [p for p in paths if CLAUDE_TMP in p.parents and (p.exists() or p.is_symlink())]
+    if not targets or dry:
+        return None
+    label = "agent-clean pre-delete: " + ", ".join(str(p.relative_to(CLAUDE_TMP)) for p in targets)
+    try:
+        done = subprocess.run(["snapper", "-c", CLAUDE_TMP_SNAPPER, "create", "--print-number",
+                               "--cleanup-algorithm", "number", "--description", label[:200]],
+                              capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        _note(f"snapshot skipped ({error}) before removing {targets}")
+        return None
+    if done.returncode != 0:
+        _note(f"snapshot skipped ({done.stderr.strip()}) before removing {targets}")
+        return None
+    number = done.stdout.strip()
+    print(f"snapshot claude-tmp #{number} (restore: snapper -c {CLAUDE_TMP_SNAPPER} undochange {number}..0 PATH)")
+    _note(f"snapshot claude-tmp #{number} before removing {targets}")
+    return number
+
+
 def clean_paths(raws, dry, settle=False):
     """Explicit removal by the owner: any refusal stops the command. A sweep passes `settle`."""
     freed = 0
+    checked = []
     for raw in raws:
         path = allowed_path(raw)
         if not path.exists() and not path.is_symlink():
@@ -597,6 +618,9 @@ def clean_paths(raws, dry, settle=False):
         reason = refusal(path, settle=settle)
         if reason:
             fail(f"refused: {path} is {reason}")
+        checked.append(path)
+    snapshot_claude_tmp(checked, dry)
+    for path in checked:
         freed += remove_one(path, dry)
     print(f"total {freed / 2**30:.2f} GiB")
 

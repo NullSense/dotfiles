@@ -115,7 +115,7 @@ exec -a "gemma4-12b@${PORT}.llama-server" llama-server \
   --threads 8 \
   --threads-batch 8 \
   "${PAR_ARGS[@]}" \
-  --no-mmap \
+  --load-mode none \
   --temp "$TEMP" \
   --top-p "$TOPP" \
   --top-k "$TOPK" \

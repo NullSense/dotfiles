@@ -81,5 +81,5 @@ exec -a "octen-embed@${PORT}.llama-server" llama-server \
   --cache-type-v q8_0 \
   --threads 8 \
   --threads-batch 8 \
-  --no-mmap \
+  --load-mode none \
   --metrics

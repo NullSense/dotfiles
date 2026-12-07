@@ -88,11 +88,22 @@
 -- QDBusTrayIcon logs "ServiceUnknown: The name is not activatable." Reuse
 -- the same watcher-wait gate.
 
--- --- 6. Dropdown terminal — managed by systemd unit (auto-restart) ---------
--- ~/.config/systemd/user/dropdown-terminal.service has Restart=always, so
--- closing the dropdown spawns a fresh instance. The unit is wanted by
--- graphical-session.target so it auto-starts; this exec-once is a belt-
--- and-braces in case the target ordering doesn't kick it.
+-- --- 6. Dropdown terminal — Hyprland owns the process -----------------------
+-- One persistent Ghostty launched here, hidden on special:dropdown by its
+-- window rule (windows.lua) and toggled with SUPER+U. No systemd unit: the
+-- only thing it bought was Restart=always, and its cgroup made every Ghostty
+-- io_uring waiter look like permanent block IO. The `--class` is the dropdown's
+-- identity in windows.lua; `--gtk-single-instance=false` keeps it a separate
+-- process from the normal Ghostty on workspace 2 (distinct app ID = distinct
+-- window rule). It sits hidden on special:dropdown until you first toggle it,
+-- so nothing renders before then. There is no supervisor any more: the SUPER+U
+-- bind in bindings.lua respawns this exact command if the shell was closed, so
+-- a lost dropdown recovers on the next toggle instead of staying dead.
+--
+-- The io_uring PSI false positive this used to cause is fixed at the source in
+-- ~/.config/ghostty/config (`async-backend = epoll`), so the process can safely
+-- stay alive for the whole session — that also keeps the toggle instant instead
+-- of paying a cold Ghostty start on every show.
 
 hl.on("hyprland.start", function()
     hl.exec_cmd("uwsm app -- udiskie -t")
@@ -108,7 +119,7 @@ hl.on("hyprland.start", function()
     hl.exec_cmd("uwsm app -- env XDG_CURRENT_DESKTOP=Unity signal-desktop --enable-features=UseOzonePlatform --ozone-platform=wayland", { workspace = "3 silent" })
     hl.exec_cmd("uwsm app -- env XDG_CURRENT_DESKTOP=Unity discord --enable-features=UseOzonePlatform --ozone-platform=wayland", { workspace = "3 silent" })
     hl.exec_cmd("uwsm app -- sh -c 'i=0; while [ $i -lt 50 ] && ! gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.NameHasOwner org.kde.StatusNotifierWatcher 2>/dev/null | grep -q true; do sleep 0.2; i=$((i+1)); done; exec env QT_QPA_PLATFORM=xcb QT_SCALE_FACTOR=0.75 Telegram'")
-    hl.exec_cmd("systemctl --user start dropdown-terminal.service")
+    hl.exec_cmd("uwsm app -- ghostty --gtk-single-instance=false --class=com.mitchellh.ghostty-dropdown")
 end)
 
 -- hyprlang `exec =` ran on every config load (startup AND reload). `config.reloaded`

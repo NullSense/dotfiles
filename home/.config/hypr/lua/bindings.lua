@@ -67,8 +67,18 @@ hl.bind(mod .. " + SHIFT + t", hl.dsp.exec_cmd("~/bin/ocr"), { description = "OC
 -- Color picker — eyedropper, copies hex to clipboard.
 hl.bind(mod .. " + SHIFT + c", hl.dsp.exec_cmd("~/bin/colorpick"), { description = "Color picker (hex)" })
 
--- Dropdown terminal — toggle the special:dropdown workspace
-hl.bind(mod .. " + u", hl.dsp.workspace.toggle_special("dropdown"), { description = "Dropdown terminal" })
+-- Dropdown terminal — toggle the special:dropdown workspace. If the previous
+-- session was closed, respawn it first so this never lands on an empty special
+-- workspace. Replaces the retired systemd unit's Restart=always without a
+-- supervisor: the terminal stays alive while hidden (shell/scrollback survive
+-- every toggle) and is only recreated when it is genuinely gone.
+local function toggle_dropdown_terminal()
+    if #hl.get_windows({ class = "com.mitchellh.ghostty-dropdown" }) == 0 then
+        hl.exec_cmd("uwsm app -- ghostty --gtk-single-instance=false --class=com.mitchellh.ghostty-dropdown")
+    end
+    hl.dispatch(hl.dsp.workspace.toggle_special("dropdown"))
+end
+hl.bind(mod .. " + u", toggle_dropdown_terminal, { description = "Dropdown terminal" })
 
 -- Dropdown Spotify — toggle the special:spotify workspace
 hl.bind(mod .. " + m", hl.dsp.workspace.toggle_special("spotify"), { description = "Dropdown Spotify" })

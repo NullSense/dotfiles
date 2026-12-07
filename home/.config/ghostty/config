@@ -32,6 +32,23 @@ window-inherit-working-directory = true
 window-inherit-font-size = true
 confirm-close-surface = true
 
+# Force libxev's epoll backend instead of io_uring (default `auto` picks io_uring on this kernel).
+#
+# Why: with io_uring, Ghostty's `renderer` and `io` threads park forever inside
+# io_cqring_wait() once a surface is realized. That wait is charged to the
+# process's cgroup as io PSI, so the dropdown's cgroup reported
+# io.pressure some=~100% of wall time even after the window was hidden — while
+# io.stat showed no block IO and every task's delayacct_blkio_ticks stayed 0.
+# It dragged global /proc/pressure/io to ~55%, which T3 Code's resource monitor
+# reads as "overloaded — waits on disk".
+#
+# Ghostty's own docs for async-backend: "we haven't found a statistically
+# significant difference between the backends with regards to memory, CPU, or
+# latency", so epoll is a safe swap. Threads then wait in ep_poll (0 PSI).
+# Applies to every Ghostty instance (dropdown and normal windows); needs a
+# full app restart to take effect.
+async-backend = epoll
+
 # 32 MiB maximum per surface, allocated as needed; retain modern terminal features.
 scrollback-limit = 33554432
 shell-integration = detect

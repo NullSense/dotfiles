@@ -12,11 +12,11 @@
 -- `inhibit_sources = audio` instead.
 
 -- --- Special workspaces / dropdown -------------------------------------------
--- Dropdown terminal — toggled by $mod+u, spawned by dropdown-terminal.service
+-- Dropdown terminal — toggled by $mod+u, launched by lua/autostart.lua
 -- as `ghostty --gtk-single-instance=false --class=com.mitchellh.ghostty-dropdown`.
--- Keep this valid GTK app ID consistent with the service and child escape rule.
--- `silent` is required on the workspace rule — without it `togglespecial`
--- focus-glitches when systemd's Restart=always races a respawn.
+-- Keep this valid GTK app ID consistent with the launch line and child escape rule.
+-- `silent` keeps the first map from jumping focus onto the hidden special
+-- workspace when the dropdown is created at session start.
 hl.window_rule({
     match = {
         class = "com.mitchellh.ghostty-dropdown",

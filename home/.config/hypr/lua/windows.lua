@@ -17,6 +17,12 @@
 -- Keep this valid GTK app ID consistent with the launch line and child escape rule.
 -- `silent` keeps the first map from jumping focus onto the hidden special
 -- workspace when the dropdown is created at session start.
+-- The pixel size below is only the bootstrap: a fixed box is wrong the moment
+-- the dropdown lands on the other monitor. 1400x900 was 55% of DP-2's logical
+-- width but 73% of DP-1's, and `center` runs once at map time, so the window
+-- kept whatever offset it mapped with (observed at [580,285] on a 1920-wide
+-- DP-1, i.e. 60px past the right edge). dropdown_box() recomputes the real
+-- geometry per monitor on every toggle and on every map; see place_dropdown().
 hl.window_rule({
     match = {
         class = "com.mitchellh.ghostty-dropdown",
@@ -26,6 +32,48 @@ hl.window_rule({
     size = "1400 900",
     center = true,
 })
+
+-- Dropdown geometry, derived from the monitor it is about to appear on.
+-- The two monitors differ in both resolution and scale (DP-1 4K@200% =
+-- 1920x1080 logical, DP-2 1440p@100% = 2560x1440 logical), so proportions are
+-- the only thing that stays correct. 55% of the logical width and 62% of the
+-- height between the reserved top/bottom areas reproduces the old 1400x900 on
+-- DP-2 and scales down to 1056x651 on DP-1.
+local function dropdown_box(mon)
+    local scale = (mon.scale and mon.scale > 0) and mon.scale or 1
+    local width, height = mon.width / scale, mon.height / scale
+    local reserved = mon.reserved or {}
+    local top, bottom = reserved.top or 0, reserved.bottom or 0
+    local usable = height - top - bottom
+    local w = math.floor(width * 0.55)
+    local h = math.floor(usable * 0.62)
+    return w, h,
+        mon.x + math.floor((width - w) / 2),
+        mon.y + top + math.floor((usable - h) / 2)
+end
+
+-- Size and centre the dropdown on the focused monitor. `target` is the window
+-- object from an event; without it the lookup is by class. Works while the
+-- window is still hidden — the special workspace only controls visibility.
+local function place_dropdown(target)
+    local win = target or hl.get_windows({ class = "com.mitchellh.ghostty-dropdown" })[1]
+    local mon = hl.get_active_monitor()
+    if not win or not mon then return win end
+    local w, h, x, y = dropdown_box(mon)
+    hl.dispatch(hl.dsp.window.resize({ x = w, y = h, window = win }))
+    hl.dispatch(hl.dsp.window.move({ x = x, y = y, window = win }))
+    return win
+end
+
+-- window.open fires once the rules above have been applied. Mapping is the one
+-- moment the bootstrap size is visible, so correct it immediately: a freshly
+-- spawned dropdown (or the one launched at session start) is already the right
+-- size and position on its first toggle.
+hl.on("window.open", function(window)
+    if window and window.class == "com.mitchellh.ghostty-dropdown" then
+        place_dropdown(window)
+    end
+end)
 
 -- A special workspace is an overlay, but Hyprland otherwise treats it as the
 -- focused placement target. Route every other window mapped while the dropdown
@@ -538,3 +586,7 @@ hl.window_rule({
     border_color = "rgba(fabd2f00) rgba(fabd2f00) rgba(fabd2f00) rgba(fabd2f00) rgba(fabd2fff) 270deg",
 })
 
+
+-- Exposed for lua/bindings.lua: the dropdown has to be re-placed on every
+-- toggle because the special workspace follows the focused monitor.
+return { place_dropdown = place_dropdown }

@@ -68,15 +68,16 @@ hl.bind(mod .. " + SHIFT + t", hl.dsp.exec_cmd("~/bin/ocr"), { description = "OC
 -- Color picker — eyedropper, copies hex to clipboard.
 hl.bind(mod .. " + SHIFT + c", hl.dsp.exec_cmd("~/bin/colorpick"), { description = "Color picker (hex)" })
 
--- Dropdown terminal — toggle the special:dropdown workspace. The box is
--- re-derived for the focused monitor on every toggle (see place_dropdown in
--- lua/windows.lua): a floating window keeps its global offset when the special
--- workspace moves monitors, so without this the dropdown stays centred for the
--- monitor it was last mapped on. If the previous session was closed, respawn it
--- first so this never lands on an empty special workspace; the window.open
--- handler then sizes the new instance. No supervisor — the terminal stays alive
--- while hidden (shell/scrollback survive every toggle) and is only recreated
--- when it is genuinely gone.
+-- Dropdown terminal — toggle the special:dropdown workspace. toggle_special
+-- already shows the workspace on the focused monitor (Actions::toggleSpecial
+-- uses focusState()->monitor()), and does not translate its windows, so the box
+-- is re-derived there on every toggle (see place_dropdown in lua/windows.lua):
+-- a floating window keeps its global offset, and without this the dropdown
+-- stays centred for the monitor it was last mapped on. If the previous session
+-- was closed, respawn it first so this never lands on an empty special
+-- workspace; the window.open handler then sizes the new instance. No supervisor
+-- — the terminal stays alive while hidden (shell/scrollback survive every
+-- toggle) and is only recreated when it is genuinely gone.
 local function toggle_dropdown_terminal()
     local win = W.place_dropdown()
     if not win then

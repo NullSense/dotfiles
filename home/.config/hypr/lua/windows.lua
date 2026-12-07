@@ -53,8 +53,10 @@ local function dropdown_box(mon)
 end
 
 -- Size and centre the dropdown on the focused monitor. `target` is the window
--- object from an event; without it the lookup is by class. Works while the
--- window is still hidden — the special workspace only controls visibility.
+-- object from an event; without it the lookup is by class. The toggle bind shows
+-- the special workspace on the focused monitor, so that is the monitor to size
+-- for. Works while the window is still hidden — the special workspace only
+-- controls visibility.
 local function place_dropdown(target)
     local win = target or hl.get_windows({ class = "com.mitchellh.ghostty-dropdown" })[1]
     local mon = hl.get_active_monitor()

@@ -41,9 +41,9 @@
 -- under `uwsm app --` : this is a session-scoped helper, not a launched app, and
 -- it must inherit HYPRLAND_INSTANCE_SIGNATURE to find .socket2.sock.
 
--- AORUS FO32U2 dual-mode: keep scale correct (4K=2.0 / FHD=1.0) across the
--- hardware resolution-switch button. Refresh rate itself is handled by
--- `mode = highres` in monitors.conf; this watcher only fixes scale on hotplug.
+-- AORUS FO32U2 dual-mode: the mode and its density-matched scale are both set
+-- in monitors.lua (4K = 1.5); there is no hotplug watcher. Re-applying that rule
+-- is what fixes the output after the hardware resolution-switch button.
 
 -- --- 2. Polkit agent: hyprpolkitagent over omarchy's polkit-gnome ----------
 -- omarchy ships polkit-gnome via /usr/lib/polkit-gnome/polkit-gnome-

@@ -517,12 +517,15 @@ end)
 -- (recording_mode=auto in config.json also makes a quick tap behave as toggle —
 -- tap once to start, tap again to stop. Use the cancel bind below if you tap
 -- and want to abort without pasting.)
-hl.bind("SUPER + ALT + D", hl.dsp.exec_cmd("echo start > ~/.config/hyprwhspr/recording_control"), { description = "Voice dictation (start)" })
-hl.bind("SUPER + ALT + D", hl.dsp.exec_cmd("echo stop  > ~/.config/hyprwhspr/recording_control"), { release = true, description = "Voice dictation (stop)" })
+hl.bind("SUPER + ALT + D", hl.dsp.exec_cmd("hyprwhspr record start"), { description = "Voice dictation (start)" })
+hl.bind("SUPER + ALT + D", hl.dsp.exec_cmd("hyprwhspr record release"), { release = true, description = "Voice dictation (stop)" })
 -- Cancel/discard the in-progress recording without transcribing or pasting.
--- Routes through the same FIFO (cancel is a valid base command at main.py:1929)
--- so it works regardless of use_hypr_bindings setting.
-hl.bind("SUPER + ALT + X", hl.dsp.exec_cmd("echo cancel > ~/.config/hyprwhspr/recording_control"), { description = "Voice dictation (cancel)" })
+-- All three binds go through the `hyprwhspr record` CLI, which writes to the
+-- daemon's FIFO at $XDG_RUNTIME_DIR/hyprwhspr/recording_control. Never echo to
+-- a hard-coded path: the FIFO moved out of ~/.config in an upstream release and
+-- the old binds silently wrote into a plain file. `release` is upstream's
+-- push-to-talk key-up action (stop, or latch a long hold).
+hl.bind("SUPER + ALT + X", hl.dsp.exec_cmd("hyprwhspr record cancel"), { description = "Voice dictation (cancel)" })
 -- Voice menu — vocab/dictionary, restart daemon, test mic, etc.
 -- Mnemonic: SUPER+ALT+v (Voice/Vocab) — sits next to the dictation key (d).
 -- NOTE: lowercase `v` matters — Hyprland treats capital V as shift+v, so

@@ -93,10 +93,13 @@ hl.window_rule({
 -- Spotify scratchpad — same dropdown pattern as ghostty (the ghostty
 -- block above): workspace + float on + size + center 1. The previous
 -- rule only set workspace, so Spotify ended up un-centered at [0,0].
--- Same `match:class Spotify` selector — verified via hyprctl clients -j.
+-- Class is matched case-insensitively: the native Wayland client reports
+-- `spotify` (older XWayland builds said `Spotify`), and spotify-launcher's own
+-- download/update window (`spotify-launcher`) belongs here too. Without this
+-- a SUPER+M toggle-off before Spotify maps dropped it on a regular workspace.
 hl.window_rule({
     match = {
-        class = "Spotify",
+        class = "^([Ss]potify|spotify-launcher)$",
     },
     workspace = "special:spotify silent",
     float = true,

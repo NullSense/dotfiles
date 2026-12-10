@@ -26,6 +26,14 @@ repairs links and preserves conflicting files under `~/.local/state/dotfiles-bac
   owned files, acceptance criteria, and a narrow validation budget before dispatch.
 - Use medium reasoning effort for delegated implementation work. The lead agent orchestrates,
   reviews results, and owns integration; keep expensive validation coordinated across agents.
+- Context is the token cost: every turn re-reads the whole conversation (measured 2026-12-10:
+  ~99% of spend was cache reads at ~370k average context per turn). Reuse a sub-agent's context
+  only for the same lane (a fix round, a follow-up on files it just wrote). Start every new lane
+  with a fresh context (T3 `t3_thread_send` `freshContext: true`, or a new delegate) and a short
+  handoff: plan section, branch/head, review file, owned paths. When a long-lived agent passes
+  ~250k tokens, restart it fresh with a handoff rather than letting it run toward the window.
+- Keep each turn's additions small: batch independent tool calls, read only the lines needed,
+  run noisy commands through `repowise distill`, and never paste whole test logs into context.
 
 For GitHub Actions, one owner runs `ci-wait` in a completion-aware background task.
 It watches runs registered for HEAD, or accepts a batch of run URLs. Report terminal

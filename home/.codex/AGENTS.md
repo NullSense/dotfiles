@@ -24,14 +24,19 @@ repairs links and preserves conflicting files under `~/.local/state/dotfiles-bac
 ## Delegation
 - The lead agent plans at high reasoning effort and gives each sub-agent a concrete plan,
   owned files, acceptance criteria, and a narrow validation budget before dispatch.
-- Use medium reasoning effort for delegated implementation work. The lead agent orchestrates,
-  reviews results, and owns integration; keep expensive validation coordinated across agents.
+- Use medium reasoning effort for delegated implementation work, low (or Haiku) for mechanical
+  edits and probes, high for reviews; Fable only for cross-crate design or very large reviews.
+  Set the effort explicitly on every dispatch (a thread keeps the effort it was launched with;
+  measured 2026-12-10: 64 of 78 implementation lanes ran at high because the lead asked for it).
+  The lead agent orchestrates, reviews results, and owns integration; keep expensive validation
+  coordinated across agents.
 - Context is the token cost: every turn re-reads the whole conversation (measured 2026-12-10:
   ~99% of spend was cache reads at ~370k average context per turn). Reuse a sub-agent's context
   only for the same lane (a fix round, a follow-up on files it just wrote). Start every new lane
   with a fresh context (T3 `t3_thread_send` `freshContext: true`, or a new delegate) and a short
-  handoff: plan section, branch/head, review file, owned paths. When a long-lived agent passes
-  ~250k tokens, restart it fresh with a handoff rather than letting it run toward the window.
+  handoff: plan section, branch/head, review file, owned paths. Restart a long-lived agent fresh
+  with a handoff at ~200k tokens and never let one pass 350k; auto-compaction (500k) is only a
+  backstop (63% of turns ran above 250k and carried 83% of cache reads).
 - Keep each turn's additions small: batch independent tool calls, read only the lines needed,
   run noisy commands through `repowise distill`, and never paste whole test logs into context.
 

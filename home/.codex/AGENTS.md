@@ -34,9 +34,12 @@ repairs links and preserves conflicting files under `~/.local/state/dotfiles-bac
   ~99% of spend was cache reads at ~370k average context per turn). Reuse a sub-agent's context
   only for the same lane (a fix round, a follow-up on files it just wrote). Start every new lane
   with a fresh context (T3 `t3_thread_send` `freshContext: true`, or a new delegate) and a short
-  handoff: plan section, branch/head, review file, owned paths. Restart a long-lived agent fresh
-  with a handoff at ~200k tokens and never let one pass 350k; auto-compaction (500k) is only a
-  backstop (63% of turns ran above 250k and carried 83% of cache reads).
+  handoff: plan section, branch/head, review file, owned paths. Within one lane, the agent works
+  to completion and auto-compaction (~500k) keeps it going; never stop a lane early, split it, or
+  hand back half-done work because of context size (user, 2026-12-10: stopping at ~200k left five
+  lanes partial and cost more in restarts than it saved). Cost control is fresh context per new
+  lane, never appending unrelated lanes to one agent (measured: 63% of turns ran above 250k and
+  carried 83% of cache reads, almost all from lanes stacked onto old contexts).
 - Keep each turn's additions small: batch independent tool calls, read only the lines needed,
   run noisy commands through `repowise distill`, and never paste whole test logs into context.
 

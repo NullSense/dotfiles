@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# rdr2-photo-sync — move RDR2 photo-mode photos out of the game profile and into
+# ~/Pictures/RDR2 Screenshots as .jpeg, clearing the in-game photo storage.
+#
+# RDR2 stores photo-mode shots as extension-less files named PRD* inside
+# ".../Rockstar Games/Red Dead Redemption 2/Profiles/<ID>/". They are a header
+# (300 bytes) followed by a JPEG stream. This runs aldnav/rdr2photobackup to
+# copy/convert them, repairs anything the converter got wrong, and only removes
+# the raw file once a valid JPEG exists for it.
+#
+# Runs from rdr2-photo-sync.timer (systemd --user). Safe to run by hand.
+set -uo pipefail
+
+DEST="${RDR2_PHOTO_DEST:-$HOME/Pictures/RDR2 Screenshots}"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/rdr2-photo-sync"
+LOG="$STATE/sync.log"
+CONVERTER="${RDR2_PHOTO_CONVERTER:-$HOME/.local/bin/rdr2photobackup}"
+
+mkdir -p "$DEST" "$STATE"
+log() { printf '%s %s\n' "$(date -Is)" "$*" >>"$LOG"; }
+
+# Never touch files under a running game; next tick picks them up.
+if pgrep -f 'RDR2\.exe' >/dev/null 2>&1 || pgrep -x 'RDR2' >/dev/null 2>&1; then
+  log "game running, skipping"
+  exit 0
+fi
+
+shopt -s nullglob
+profiles=()
+add_root() { # $1 = the "Rockstar Games/Red Dead Redemption 2" directory
+  [ -d "$1/Profiles" ] || return 0
+  for p in "$1"/Profiles/*/; do [ -d "$p" ] && profiles+=("$p"); done
+}
+
+# Native/Linux side (Proton with a shared Documents dir, or a local install).
+add_root "$HOME/Documents/Rockstar Games/Red Dead Redemption 2"
+add_root "$HOME/Documents/Rockstar Games/RDR2"
+
+# Proton / Wine / Lutris / Heroic prefixes.
+for d in \
+  "$HOME"/.local/share/Steam/steamapps/compatdata/1174180/pfx/drive_c/users/*/Documents/*/Red*Dead*Redemption*2 \
+  "$HOME"/Games/*/drive_c/users/*/Documents/*/Red*Dead*Redemption*2 \
+  "$HOME"/.wine/drive_c/users/*/Documents/*/Red*Dead*Redemption*2 \
+  "$HOME"/.var/app/*/data/Steam/steamapps/compatdata/1174180/pfx/drive_c/users/*/Documents/*/Red*Dead*Redemption*2; do
+  add_root "$d"
+done
+shopt -u nullglob
+
+if [ "${#profiles[@]}" -eq 0 ]; then
+  log "no RDR2 profiles found (game not installed yet?)"
+  exit 0
+fi
+
+for p in "${profiles[@]}"; do
+  raws=("$p"PRD*)
+  [ "${#raws[@]}" -gt 0 ] || continue
+  log "converting ${#raws[@]} photo(s) from $p"
+
+  if [ -x "$CONVERTER" ]; then
+    "$CONVERTER" "$p" "$DEST" >>"$LOG" 2>&1 || log "converter exited $? for $p"
+  else
+    log "converter missing at $CONVERTER, using built-in fallback"
+    for f in "${raws[@]}"; do cp -p -- "$f" "$DEST"/; done
+  fi
+
+  # Validate the outputs; recover any raw file the converter left behind, then
+  # delete the raw copy from DEST so only .jpeg remains.
+  python3 - "$DEST" >>"$LOG" 2>&1 <<'PY'
+import pathlib, sys
+dest = pathlib.Path(sys.argv[1])
+raws = sorted(
+    p for p in dest.glob("PRD*")
+    if p.is_file() and p.suffix.lower() not in (".jpeg", ".jpg")
+)
+fixed = removed = 0
+for raw in raws:
+    data = raw.read_bytes()
+    jpegs = [j for j in dest.glob(f"*{raw.name}.jpeg") if j.is_file()]
+    good = [j for j in jpegs if j.read_bytes()[:3] == b"\xff\xd8\xff"]
+    if not good:
+        off = data.find(b"\xff\xd8\xff")
+        if off >= 0:
+            out = dest / f"{raw.name}.jpeg"
+            out.write_bytes(data[off:])
+            good, fixed = [out], fixed + 1
+    if good:
+        raw.unlink()
+        removed += 1
+print(f"validated/cleaned raws: {removed}, repaired: {fixed}")
+PY
+  log "done with $p"
+done
+
+exit 0

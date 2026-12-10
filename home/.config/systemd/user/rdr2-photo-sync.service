@@ -1,0 +1,6 @@
+[Unit]
+Description=Move RDR2 photo-mode photos into ~/Pictures/RDR2 Screenshots
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/rdr2-photo-sync
